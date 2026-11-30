@@ -3,6 +3,8 @@ import type { Octokit } from '@octokit/rest';
 import { fetchPRDiff } from '../../src/resolver/github.js';
 import { loadHostedPinnedGitDiff, loadPinnedGitDiff, PinnedGitObjectsUnavailableError } from '../../src/resolver/git.js';
 import type { FileChange } from '../../src/resolver/types.js';
+import { resolveReviewTarget } from '../../src/resolver/target.js';
+import { buildRunHeader } from '../../src/report/run-header.js';
 
 vi.mock('../../src/resolver/git.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/resolver/git.js')>(),
@@ -291,5 +293,53 @@ describe('authoritative PR patch acquisition', () => {
     await expect(fetchPRDiff(target, 'test-token', f.client, { maxDiffBytes: 16 * 1024 * 1024 })).rejects.toThrow('merge base disagrees');
     f.get.mockResolvedValueOnce({ data: f.pr }).mockResolvedValue({ data: { ...f.pr, head: { ...f.pr.head, sha: 'd'.repeat(40) } } });
     await expect(fetchPRDiff(target, 'test-token', f.client, { maxDiffBytes: 16 * 1024 * 1024 })).rejects.toThrow('moved');
+  });
+});
+
+describe('binary files recorded in the evidence (RCL-243)', () => {
+  const logo: FileChange = { filename: 'logo.png', status: 'added', additions: 0, deletions: 0, patch: '',
+    language: 'unknown', blobSha: 'd'.repeat(40), binary: true };
+
+  it('lists the binaries of a pinned patch by path and blob id and still reviews the text', async () => {
+    const f = fixture([complete, complete]);
+    vi.mocked(loadPinnedGitDiff).mockResolvedValue({ source: 'local', files: [complete, logo],
+      rawDiff: 'full pinned patch', mergeBaseSha: mergeBase });
+    const diff = await fetchPRDiff(target, undefined, f.client, { maxDiffBytes: 16 * 1024 * 1024 });
+    expect(diff.metadata?.binaryFiles).toEqual({ count: 1, files: [{ path: 'logo.png', blobSha: 'd'.repeat(40) }] });
+    expect(diff.files.find(file => file.filename === 'a.ex')?.patch).toBe(complete.patch);
+    const runTarget = await resolveReviewTarget(diff, undefined, {});
+    const header = buildRunHeader({ rclVersion: 'test', command: 'review', target: runTarget, diff, roster: [],
+      config: {} as never, thresholds: { minConsensusScore: 0, minConfidence: 0, dedupeLineWindow: 0, jaccardThreshold: 0 },
+      gating: { mode: 'severity', minModels: 1 } as never, runner: { kind: 'human' },
+      startedAt: new Date(0), finishedAt: new Date(0), ciExitCode: 0 } as never);
+    expect(header.target.binary_files).toEqual({ count: 1, files: [{ path: 'logo.png', blob_sha: 'd'.repeat(40) }] });
+  });
+
+  it('caps the listed binaries at 100 sorted paths while counting all of them', async () => {
+    const many = Array.from({ length: 130 }, (_, i) => ({ ...logo, filename: `img/${String(129 - i).padStart(3, '0')}.png` }));
+    const f = fixture([complete, ...many]);
+    vi.mocked(loadPinnedGitDiff).mockResolvedValue({ source: 'local', files: [complete, ...many],
+      rawDiff: 'full pinned patch', mergeBaseSha: mergeBase });
+    const diff = await fetchPRDiff(target, undefined, f.client, { maxDiffBytes: 16 * 1024 * 1024 });
+    expect(diff.metadata?.binaryFiles?.count).toBe(130);
+    expect(diff.metadata?.binaryFiles?.files).toHaveLength(100);
+    expect(diff.metadata?.binaryFiles?.files[0]?.path).toBe('img/000.png');
+  });
+
+  it('lists a certified binary from the API comparison but not a mode-only change', async () => {
+    const sha = 'd'.repeat(40);
+    const f = fixture([
+      { filename: 'logo.png', status: 'modified', additions: 0, deletions: 0, sha },
+      { filename: 'script.sh', status: 'modified', additions: 0, deletions: 0, sha },
+    ], 'diff --git a/logo.png b/logo.png\nindex eeeeeee..ddddddd 100644\nBinary files a/logo.png and b/logo.png differ\n' +
+      'diff --git a/script.sh b/script.sh\nold mode 100644\nnew mode 100755\n');
+    const diff = await fetchPRDiff(target, undefined, f.client);
+    expect(loadPinnedGitDiff).not.toHaveBeenCalled();
+    expect(diff.metadata?.binaryFiles).toEqual({ count: 1, files: [{ path: 'logo.png', blobSha: sha }] });
+  });
+
+  it('records nothing for a PR without binaries', async () => {
+    const diff = await fetchPRDiff(target, undefined, fixture().client);
+    expect(diff.metadata?.binaryFiles).toBeUndefined();
   });
 });

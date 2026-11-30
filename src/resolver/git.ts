@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseDiffFromString } from './local.js';
 import { parseUnifiedDiff } from '../prepare/unified-diff.js';
-import type { Diff } from './types.js';
+import { binaryChangeLines } from './git-paths.js';
+import type { Diff, FileChange } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -225,6 +226,11 @@ export async function loadPinnedGitDiff(options: PinnedGitDiffOptions): Promise<
   return readPinnedPatch(readGit, mergeBaseSha, options.headSha, maxBytes);
 }
 
+const EMPTY_TREE: Record<string, string> = {
+  sha1: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  sha256: '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321',
+};
+
 async function readPinnedPatch(
   readGit: (args: string[], bound?: number) => Promise<string>,
   mergeBaseSha: string,
@@ -233,21 +239,33 @@ async function readPinnedPatch(
 ): Promise<Diff & { mergeBaseSha: string }> {
   let rawDiff: string;
   try {
+    // A .gitattributes `binary` or `-diff` would print a text change as binary
+    // and so hide it from review. Reading attributes from the empty tree
+    // leaves only the content to decide what is binary.
+    const emptyTree = EMPTY_TREE[(await readGit(['rev-parse', '--show-object-format'])).trim()];
+    if (emptyTree === undefined) throw new Error('unknown object format');
     // diff.relative and diff.ignoreSubmodules would silently drop files from a
     // "complete" patch, so the reader's own configuration must not decide.
     // quotepath on makes Git C-quote every non-ASCII byte, so an unquoted path
     // is ASCII and a raw U+FFFD can only be lossy decoding, never a filename.
-    rawDiff = await readGit(['-c', 'core.quotepath=true', '-c', 'diff.algorithm=myers',
+    // Without --binary a binary change is one `Binary files … differ` line,
+    // so binary content neither enters review nor spends the byte bound.
+    rawDiff = await readGit([`--attr-source=${emptyTree}`, '-c', 'core.quotepath=true', '-c', 'diff.algorithm=myers',
       '-c', 'diff.indentHeuristic=true', '-c', 'diff.relative=false', 'diff', '--ignore-submodules=none', '--no-color', '--no-ext-diff', '--no-textconv',
-      '--find-renames=50%', '--full-index', '--binary', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3',
+      '--find-renames=50%', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3',
       mergeBaseSha, headSha, '--'], maxBytes);
   } catch (error) {
     if (error instanceof PinnedGitObjectsUnavailableError || error instanceof PinnedPatchEncodingError) throw error;
     throw new Error(`Pinned PR diff could not be read within its ${maxBytes}-byte output bound.`);
   }
-  if (/^GIT binary patch$/m.test(rawDiff) || /^Binary files .+ differ$/m.test(rawDiff)) {
-    throw new Error('A complete PR patch contains binary changes that cannot be represented as textual review input.');
-  }
+  return { ...parsePinnedPatch(rawDiff), mergeBaseSha };
+}
+
+/**
+ * Parse a pinned `git diff --full-index` patch, proving every block became
+ * exactly one file. A binary block becomes a patchless file bound to its blob id.
+ */
+export function parsePinnedPatch(rawDiff: string): Diff {
   // The parser proves each header against its path metadata (or exact
   // same-path symmetry). Counting blocks alone cannot detect wrong identities.
   const diff = parseDiffFromString(rawDiff);
@@ -256,16 +274,32 @@ async function readPinnedPatch(
     throw new Error('Pinned PR patch parsing was incomplete; unsupported or ambiguous filenames cannot be skipped.');
   }
   for (const [index, file] of diff.files.entries()) {
+    const block = blocks[index]!;
+    const ids = /^index ([a-f0-9]+)\.\.([a-f0-9]+)/m.exec(block);
+    if (ids) file.blobSha = /^0+$/.test(ids[2]!) ? ids[1]! : ids[2]!;
+    if (/^Binary files /m.test(block)) {
+      if (!isExactBinaryBlock(block, file)) throw new Error(`Pinned PR patch has a malformed binary change for ${file.filename}.`);
+      file.binary = true;
+      continue;
+    }
     if (file.patch) {
       if (!parseUnifiedDiff(file.patch).ok) throw new Error(`Pinned PR patch is incomplete for ${file.filename}.`);
       const lines = file.patch.split('\n');
       file.additions = lines.filter(line => line.startsWith('+')).length;
       file.deletions = lines.filter(line => line.startsWith('-')).length;
     }
-    const ids = /^index ([a-f0-9]+)\.\.([a-f0-9]+)/m.exec(blocks[index]!);
-    if (ids) file.blobSha = /^0+$/.test(ids[2]!) ? ids[1]! : ids[2]!;
   }
-  return { ...diff, mergeBaseSha };
+  return diff;
+}
+
+/**
+ * A binary block carries no patch, a full blob id and exactly one closing
+ * `Binary files … differ` line naming this file, so it cannot hide a text hunk.
+ */
+function isExactBinaryBlock(block: string, file: FileChange): boolean {
+  return file.patch === '' && file.blobSha !== undefined && FULL_OBJECT_ID.test(file.blobSha) &&
+    block.match(/^Binary files /gm)?.length === 1 &&
+    binaryChangeLines(file).some(line => block.endsWith(`\n${line}\n`));
 }
 
 const HOSTED_GIT_TIMEOUT_MS = 180_000;

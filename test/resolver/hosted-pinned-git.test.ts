@@ -61,7 +61,8 @@ beforeEach(() => {
         return;
       }
       if (args.includes('config')) child.stdout.write(`${origin}\n`);
-      if (args.includes('rev-parse')) child.stdout.write(`${wrongCommit ? baseSha : args.at(-1)!.split('^')[0]}\n`);
+      if (args.includes('--show-object-format')) child.stdout.write('sha1\n');
+      else if (args.includes('rev-parse')) child.stdout.write(`${wrongCommit ? baseSha : args.at(-1)!.split('^')[0]}\n`);
       if (args.includes('diff')) child.stdout.write(invalidUtf8 ? Buffer.concat([Buffer.from(rawDiff), Buffer.from([0xe9, 0x0a])]) : rawDiff);
       child.emit('close', 0);
     });

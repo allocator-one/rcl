@@ -62,6 +62,7 @@ export async function resolveReviewTarget(
       headRef: m.head,
       baseRef: m.base,
       ...(m.leftOut ? { leftOut: m.leftOut } : {}),
+      ...(m.binaryFiles ? { binaryFiles: m.binaryFiles } : {}),
     };
   }
   if (gitMode) {

@@ -12,6 +12,8 @@ export interface FileChange {
    * patch — to its content in the diff digest.
    */
   blobSha?: string;
+  /** Git reported a binary change: there is no textual patch to review, only `blobSha`. */
+  binary?: true;
 }
 
 /**
@@ -26,6 +28,16 @@ export interface LeftOutPaths {
   count: number;
   /** Sorted; at most the first 100, `count` carries the total. */
   paths: string[];
+}
+
+/**
+ * Binary files in the PR. The council reads no patch for them; each stays in
+ * the diff by name and blob id, so `diff_sha256` changes with its content.
+ */
+export interface BinaryFiles {
+  count: number;
+  /** Sorted by path; at most the first 100, `count` carries the total. */
+  files: { path: string; blobSha: string }[];
 }
 
 export interface PRMetadata {
@@ -50,6 +62,7 @@ export interface PRMetadata {
   labels: string[];
   draft: boolean;
   leftOut?: LeftOutPaths;
+  binaryFiles?: BinaryFiles;
 }
 
 export interface Diff {

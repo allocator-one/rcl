@@ -1,0 +1,119 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadPinnedGitDiff, parsePinnedPatch } from '../../src/resolver/git.js';
+
+const exec = promisify(execFile);
+const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+  GIT_CONFIG_GLOBAL: nullDevice, GIT_CONFIG_SYSTEM: nullDevice };
+
+// NUL bytes make Git treat the content as binary; the shared prefix keeps a
+// modified copy similar enough to be detected as a rename.
+const binary = (seed: number, size = 4096): Buffer =>
+  Buffer.from(Array.from({ length: size }, (_, index) => (index % 7 === 0 ? 0 : (index * seed) % 251)));
+
+describe('pinned PR binary changes (RCL-243)', () => {
+  let cwd: string, baseSha: string, headSha: string;
+  const git = async (...args: string[]) => (await exec('git', args, { cwd, env })).stdout.trim();
+  const nonAscii = 'café.png';
+  beforeAll(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'rcl-pinned-binary-'));
+    await git('init', '--template=', '-q');
+    await git('config', 'user.email', 'test@example.com');
+    await git('config', 'user.name', 'Test');
+    await git('remote', 'add', 'origin', 'git@github.com:o/r.git');
+    await writeFile(join(cwd, 'a.ex'), 'old\n');
+    await writeFile(join(cwd, 'logo.png'), binary(3));
+    await writeFile(join(cwd, 'old.bin'), binary(5));
+    await writeFile(join(cwd, 'deleted.bin'), binary(7));
+    await writeFile(join(cwd, nonAscii), binary(11));
+    await git('add', '.'); await git('commit', '-qm', 'base');
+    baseSha = await git('rev-parse', 'HEAD');
+    await writeFile(join(cwd, 'a.ex'), 'new\n');
+    await writeFile(join(cwd, 'logo.png'), binary(13));
+    await writeFile(join(cwd, 'added.png'), binary(17));
+    await rm(join(cwd, 'old.bin'));
+    await writeFile(join(cwd, 'new.bin'), Buffer.concat([binary(5), Buffer.from([0, 9, 9])]));
+    await rm(join(cwd, 'deleted.bin'));
+    await writeFile(join(cwd, nonAscii), binary(19));
+    await git('add', '.'); await git('commit', '-qm', 'head');
+    headSha = await git('rev-parse', 'HEAD');
+  });
+  afterAll(async () => { await rm(cwd, { recursive: true, force: true }); });
+
+  it('keeps every binary change as a patchless file bound to its full blob id', async () => {
+    const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
+    const blob = (sha: string, path: string) => git('rev-parse', `${sha}:${path}`);
+    const byName = new Map(diff.files.map(file => [file.filename, file]));
+    expect([...byName.keys()].sort()).toEqual(['a.ex', 'added.png', 'deleted.bin', 'logo.png', 'new.bin', nonAscii].sort());
+    expect(byName.get('logo.png')).toMatchObject({ status: 'modified', patch: '', binary: true,
+      additions: 0, deletions: 0, blobSha: await blob(headSha, 'logo.png') });
+    expect(byName.get('added.png')).toMatchObject({ status: 'added', patch: '', binary: true,
+      blobSha: await blob(headSha, 'added.png') });
+    expect(byName.get('new.bin')).toMatchObject({ status: 'renamed', previousFilename: 'old.bin', patch: '', binary: true,
+      blobSha: await blob(headSha, 'new.bin') });
+    expect(byName.get('deleted.bin')).toMatchObject({ status: 'deleted', patch: '', binary: true,
+      blobSha: await blob(baseSha, 'deleted.bin') });
+    expect(byName.get(nonAscii)).toMatchObject({ status: 'modified', patch: '', binary: true,
+      blobSha: await blob(headSha, nonAscii) });
+  });
+
+  it('still reviews the text change next to the binaries', async () => {
+    const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
+    const text = diff.files.find(file => file.filename === 'a.ex');
+    expect(text).toMatchObject({ patch: '@@ -1 +1 @@\n-old\n+new\n', additions: 1, deletions: 1 });
+    expect(text?.binary).toBeUndefined();
+    expect(diff.rawDiff).not.toContain('GIT binary patch');
+  });
+});
+
+describe('pinned binary block validation (RCL-243)', () => {
+  const blob = 'd'.repeat(40);
+  const header = `diff --git a/logo.png b/logo.png\nindex ${'e'.repeat(40)}..${blob} 100644\n`;
+
+  it.each([
+    { name: 'a text hunk after the binary line', raw: `${header}Binary files a/logo.png and b/logo.png differ\n@@ -1 +1 @@\n-old\n+new\n` },
+    { name: 'a binary line naming another file', raw: `${header}Binary files a/other.png and b/other.png differ\n` },
+    { name: 'two binary lines', raw: `${header}Binary files a/logo.png and b/logo.png differ\nBinary files a/logo.png and b/logo.png differ\n` },
+    { name: 'an abbreviated blob id', raw: 'diff --git a/logo.png b/logo.png\nindex eeeeeee..ddddddd 100644\nBinary files a/logo.png and b/logo.png differ\n' },
+  ])('refuses $name', ({ raw }) => {
+    expect(() => parsePinnedPatch(raw)).toThrow('malformed binary change for logo.png');
+  });
+});
+
+describe('pinned binary detection ignores .gitattributes (RCL-243)', () => {
+  let cwd: string, baseSha: string, headSha: string;
+  const git = async (...args: string[]) => (await exec('git', args, { cwd, env })).stdout.trim();
+  beforeAll(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'rcl-pinned-attributes-'));
+    await git('init', '--template=', '-q');
+    await git('config', 'user.email', 'test@example.com');
+    await git('config', 'user.name', 'Test');
+    await git('remote', 'add', 'origin', 'git@github.com:o/r.git');
+    await writeFile(join(cwd, 'hidden.ex'), 'old\n');
+    await writeFile(join(cwd, 'base-hidden.ex'), 'old\n');
+    await writeFile(join(cwd, '.gitattributes'), 'base-hidden.ex -diff\n');
+    await git('add', '.'); await git('commit', '-qm', 'base');
+    baseSha = await git('rev-parse', 'HEAD');
+    // The PR marks its own text change binary; the checkout holds the head.
+    await writeFile(join(cwd, '.gitattributes'), 'base-hidden.ex -diff\nhidden.ex binary\n');
+    await writeFile(join(cwd, 'hidden.ex'), 'new\n');
+    await writeFile(join(cwd, 'base-hidden.ex'), 'new\n');
+    await git('add', '.'); await git('commit', '-qm', 'head');
+    headSha = await git('rev-parse', 'HEAD');
+  });
+  afterAll(async () => { await rm(cwd, { recursive: true, force: true }); });
+
+  it('reviews a text change that any .gitattributes marks binary or -diff', async () => {
+    const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
+    for (const name of ['hidden.ex', 'base-hidden.ex']) {
+      const file = diff.files.find(candidate => candidate.filename === name);
+      expect(file).toMatchObject({ patch: '@@ -1 +1 @@\n-old\n+new\n' });
+      expect(file?.binary).toBeUndefined();
+    }
+  });
+});

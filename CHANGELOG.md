@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Review a PR that changes binary files instead of failing with "A complete PR
+  patch contains binary changes". The council reviews the text changes; each
+  binary file stays bound in `diff_sha256` by its blob id, and
+  `run.target.binary_files` lists the count and up to 100 paths with their blob
+  ids. The complete-patch reader decides what is binary from the content alone,
+  so a `.gitattributes` `binary` or `-diff` rule cannot take a text change out
+  of the patch it reads (RCL-243).
 - Stop the **Sync skills** workflow from opening pull requests in the five Infra
   One repositories that now vendor their `/rcl` skills from the infraone fork:
   `skills/consumers.json` is empty, the workflow reads it, says "No consumers

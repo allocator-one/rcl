@@ -222,6 +222,16 @@ uses a macro defined in the file is not understood and could unset an earlier
 rule, so it counts as "not generated" for the paths it might match. PR targets
 only: patch files and `--staged`/`--working-tree` carry no base to read from.
 
+**Binary files in a PR.** Images, archives and other binary files have no text
+for the council to read, so a PR target reviews only its text changes and never
+fails on its binaries. Each binary file stays in the diff by name, status and
+git blob id, so `diff_sha256` still changes with its content, and the report's
+`run.target.binary_files` records the count and up to 100 paths with their blob
+ids. When rcl reads the complete patch from git (a PR whose API patches are
+truncated, or an explicit `--max-review-chunks`), only the content decides what is
+binary: a `binary` or `-diff` rule in any `.gitattributes` does not take a text
+file out of review there.
+
 | Flag | Description |
 | --- | --- |
 | `--staged` / `--working-tree` | Review uncommitted changes instead of a target |
