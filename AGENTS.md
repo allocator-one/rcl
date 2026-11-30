@@ -1,5 +1,11 @@
 # Agent Instructions
 
+> **Infra One's review gate runs a fork, not this package.** allocator-one's
+> review gate, `/rcl` and `/rcl-converge` run `infraone rcl`, harness-cli's
+> fork of this code in `src/rcl/`. Make a change meant for the gate there
+> first and file it on Harness team `CLI`. Cherry-pick it here only when npm
+> `rcl` needs it too, following harness-cli's `src/rcl/FORK.md`.
+
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 
 > **Architecture in one line:** Issues live in a local Dolt database
