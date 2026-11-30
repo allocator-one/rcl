@@ -18,6 +18,8 @@
   executable, as rcl already did for a binary whose content changes. A text
   file renamed or marked executable, and a binary renamed to another generic
   name, are reviewed as before (RCL-260).
+- Refuse a renamed or newly executable file that Git gives no text-or-binary
+  answer for, instead of letting it through unclassified (CLI-205).
 - Stop the **Sync skills** workflow from opening pull requests in the five Infra
   One repositories that now vendor their `/rcl` skills from the infraone fork:
   `skills/consumers.json` is empty, the workflow reads it, says "No consumers

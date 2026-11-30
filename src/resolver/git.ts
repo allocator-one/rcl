@@ -346,7 +346,7 @@ async function readPinnedPatch(
 }
 
 /** A content-free change that gives its blob a source name or the executable bit. */
-interface MetadataCheck { file: FileChange; refusal: string }
+export interface MetadataCheck { file: FileChange; refusal: string }
 
 /**
  * A pure rename or mode change carries no content diff, so Git never says
@@ -354,7 +354,7 @@ interface MetadataCheck { file: FileChange; refusal: string }
  * empty tree reads only those blobs, under the same pinned attributes and
  * size threshold as the patch, and Git prints a binary as `-\t-`.
  */
-async function refuseRunnableMetadataChanges(
+export async function refuseRunnableMetadataChanges(
   readGit: (args: string[], bound?: number) => Promise<string>,
   emptyTree: string,
   headSha: string,
@@ -365,9 +365,18 @@ async function refuseRunnableMetadataChanges(
     const records = (await readGit([`--attr-source=${emptyTree}`, '--literal-pathspecs', '-c', `core.attributesFile=${NULL_DEVICE}`,
       '-c', 'core.bigFileThreshold=512m', 'diff', '--no-ext-diff', '--no-textconv', '--numstat', '-z',
       emptyTree, headSha, '--', ...batch.map(check => check.file.filename)], 1024 * 1024)).split('\0').filter(Boolean);
-    const binaryPaths = new Set(records.filter(record => record.startsWith('-\t-\t')).map(record => record.slice(4)));
-    const refused = batch.find(check => binaryPaths.has(check.file.filename));
-    if (refused) throw new Error(refused.refusal);
+    const binaryByPath = new Map(records.map(record => {
+      const [added, deleted, ...path] = record.split('\t');
+      return [path.join('\t'), added === '-' && deleted === '-'] as const;
+    }));
+    for (const check of batch) {
+      // A path Git did not answer for is unclassified, and unclassified is not text.
+      const binary = binaryByPath.get(check.file.filename);
+      if (binary === undefined) {
+        throw new Error(`Pinned PR file ${check.file.filename} could not be classified as text or binary, so its change cannot be reviewed.`);
+      }
+      if (binary) throw new Error(check.refusal);
+    }
   }
 }
 

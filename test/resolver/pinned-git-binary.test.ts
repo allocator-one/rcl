@@ -4,7 +4,8 @@ import { promisify } from 'node:util';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadPinnedGitDiff, parsePinnedPatch } from '../../src/resolver/git.js';
+import { loadPinnedGitDiff, parsePinnedPatch, refuseRunnableMetadataChanges } from '../../src/resolver/git.js';
+import type { FileChange } from '../../src/resolver/types.js';
 
 const exec = promisify(execFile);
 const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -313,5 +314,22 @@ describe('pinned binary detection ignores reader-local Git settings (RCL-243)', 
     } finally {
       await rm(join(cwd, '.git', 'info', 'attributes'));
     }
+  });
+});
+
+describe('metadata-only binary classification (CLI-205)', () => {
+  const emptyTree = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+  const head = 'a'.repeat(40);
+  const check = (filename: string) => ({ file: { filename, status: 'renamed', patch: '', additions: 0, deletions: 0 } as FileChange, refusal: `refuse ${filename}` });
+
+  it('refuses a candidate that Git returns no numstat record for', async () => {
+    const readGit = async () => '1\t0\trun.sh\0';
+    await expect(refuseRunnableMetadataChanges(readGit, emptyTree, head, [check('run.sh'), check('tool.py')]))
+      .rejects.toThrow('Pinned PR file tool.py could not be classified as text or binary');
+  });
+
+  it('passes candidates that Git classifies as text', async () => {
+    const readGit = async () => '1\t0\trun.sh\0' + '2\t0\ttool.py\0';
+    await expect(refuseRunnableMetadataChanges(readGit, emptyTree, head, [check('run.sh'), check('tool.py')])).resolves.toBeUndefined();
   });
 });
