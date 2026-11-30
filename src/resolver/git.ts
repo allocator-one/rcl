@@ -250,7 +250,7 @@ async function refuseAttributeClassifiedBinaries(
     file.previousFilename === undefined ? [file.filename] : [file.filename, file.previousFilename]))];
   for (let start = 0; start < paths.length; start += ATTRIBUTE_CHECK_BATCH) {
     const batch = paths.slice(start, start + ATTRIBUTE_CHECK_BATCH);
-    const fields = (await readGit([`--attr-source=${emptyTree}`, 'check-attr', '-z', 'diff', '--', ...batch], 1024 * 1024)).split('\0');
+    const fields = (await readGit([`--attr-source=${emptyTree}`, '-c', `core.attributesFile=${NULL_DEVICE}`, 'check-attr', '-z', 'diff', '--', ...batch], 1024 * 1024)).split('\0');
     // Each record is path, attribute, value; the output ends with a NUL.
     for (let index = 2; index < fields.length; index += 3) {
       if (fields[index] !== 'unspecified') {

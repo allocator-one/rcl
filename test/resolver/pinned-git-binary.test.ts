@@ -62,6 +62,21 @@ describe('pinned PR binary changes (RCL-243)', () => {
       blobSha: await blob(headSha, nonAscii) });
   });
 
+  it('leaves out real binaries that a global attributes file marks -diff', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'rcl-pinned-binary-home-'));
+    const previous = process.env.XDG_CONFIG_HOME;
+    await mkdir(join(home, 'git'), { recursive: true });
+    await writeFile(join(home, 'git', 'attributes'), '*.png -diff\n');
+    process.env.XDG_CONFIG_HOME = home;
+    try {
+      const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
+      expect(diff.files.find(file => file.filename === 'logo.png')).toMatchObject({ binary: true, patch: '' });
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous;
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it('still reviews the text change next to the binaries', async () => {
     const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
     const text = diff.files.find(file => file.filename === 'a.ex');
