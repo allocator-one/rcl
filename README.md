@@ -236,7 +236,10 @@ when a file Git prints as binary is valid UTF-8 text in the content the PR leave
 behind (the old content for a deletion), such as a source file with a NUL byte,
 or, because interpreters run arbitrary bytes in comments, when a binary that
 stays in the tree has a known source or text name or an executable mode (100755).
-Clear the executable bit on a data file such as a font to leave it out. When the
+The same rules hold for a binary that is only renamed or only changes mode:
+renaming it to a source name or giving it the executable bit is refused, and
+rcl reads just those blobs to tell. Clear the executable bit on a data file such
+as a font to leave it out. When the
 changed binaries do not fit the fetch (512 MB, 180 seconds), the refusal names
 the bound and the PR's binary size.
 

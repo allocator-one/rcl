@@ -143,6 +143,58 @@ describe('pinned binary changes whose content is text (RCL-243)', () => {
   });
 });
 
+describe('pinned renames and mode changes of binaries (RCL-260)', () => {
+  let cwd: string, baseSha: string;
+  const git = async (...args: string[]) => (await exec('git', args, { cwd, env })).stdout.trim();
+  // Each change stages its rename or executable bit in the index, so the
+  // outcome does not depend on the filesystem tracking modes.
+  const commitHead = async (change: () => Promise<unknown>): Promise<string> => {
+    await git('checkout', '-q', '-f', '--detach', baseSha);
+    await change();
+    await git('commit', '-qm', 'head');
+    return git('rev-parse', 'HEAD');
+  };
+  const load = (headSha: string) => loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
+  beforeAll(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'rcl-pinned-binary-metadata-'));
+    await git('init', '--template=', '-q');
+    await git('config', 'user.email', 'test@example.com');
+    await git('config', 'user.name', 'Test');
+    await git('remote', 'add', 'origin', 'git@github.com:o/r.git');
+    await writeFile(join(cwd, 'payload.bin'), binary(3));
+    await writeFile(join(cwd, 'notes.txt'), 'plain text\n');
+    await git('add', '.'); await git('commit', '-qm', 'base');
+    baseSha = await git('rev-parse', 'HEAD');
+  });
+  afterAll(async () => { await rm(cwd, { recursive: true, force: true }); });
+
+  it('refuses a binary renamed to a source path and says to keep a generic name', async () => {
+    const headSha = await commitHead(() => git('mv', 'payload.bin', 'run.sh'));
+    await expect(load(headSha)).rejects.toThrow('run.sh is shell source that Git prints as binary');
+    await expect(load(headSha)).rejects.toThrow('keep the binary under a generic name');
+  });
+
+  it.each([
+    { name: 'made executable in place', change: () => git('update-index', '--chmod=+x', 'payload.bin'), path: 'payload.bin' },
+    { name: 'made executable while renamed to a generic name', path: 'payload.dat',
+      change: async () => { await git('mv', 'payload.bin', 'payload.dat'); await git('update-index', '--chmod=+x', 'payload.dat'); } },
+  ])('refuses a binary $name', async ({ change, path }) => {
+    const headSha = await commitHead(change);
+    await expect(load(headSha)).rejects.toThrow(`${path} is executable (mode 100755); clear its executable bit`);
+  });
+
+  it.each([
+    { name: 'a binary renamed to another generic name', change: () => git('mv', 'payload.bin', 'payload.dat') },
+    { name: 'a text file renamed to a source path', change: () => git('mv', 'notes.txt', 'notes.js') },
+    { name: 'a text file made executable', change: () => git('update-index', '--chmod=+x', 'notes.txt') },
+  ])('passes $name', async ({ change }) => {
+    const headSha = await commitHead(change);
+    const diff = await load(headSha);
+    expect(diff.files).toHaveLength(1);
+    expect(diff.files[0]).toMatchObject({ patch: '' });
+  });
+});
+
 describe('pinned binary block validation (RCL-243)', () => {
   const blob = 'd'.repeat(40);
   const ids = `${'e'.repeat(40)}..${blob}`;

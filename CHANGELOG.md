@@ -14,6 +14,10 @@
   longer lets a file skip review: a PR with a binary change is always read from
   git, and a fetch that exceeds its bound names the bound and the PR's binary
   size (RCL-243).
+- Refuse a binary that a PR only renames to a source name or only marks
+  executable, as rcl already did for a binary whose content changes. A text
+  file renamed or marked executable, and a binary renamed to another generic
+  name, are reviewed as before (RCL-260).
 - Stop the **Sync skills** workflow from opening pull requests in the five Infra
   One repositories that now vendor their `/rcl` skills from the infraone fork:
   `skills/consumers.json` is empty, the workflow reads it, says "No consumers
