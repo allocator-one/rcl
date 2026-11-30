@@ -231,7 +231,9 @@ ids. When rcl reads the complete patch from git (a PR whose API patches are
 truncated, or an explicit `--max-review-chunks`), only the content decides what is
 binary: a `binary` or `-diff` rule in any `.gitattributes` does not take a text
 file out of review there. A `-diff` rule in `.git/info/attributes`, which Git always
-reads, makes the read fail instead.
+reads, makes the read fail instead. So does a file Git prints as binary whose new
+content (the old content for a deletion) is valid UTF-8 text, such as a source file
+with a NUL byte: it is text, so it cannot leave review.
 
 | Flag | Description |
 | --- | --- |

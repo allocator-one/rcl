@@ -223,7 +223,8 @@ export async function loadPinnedGitDiff(options: PinnedGitDiffOptions): Promise<
   if (options.expectedMergeBaseSha !== undefined && options.expectedMergeBaseSha !== mergeBaseSha) {
     throw new Error('Pinned PR merge base disagrees with the exact GitHub comparison.');
   }
-  return readPinnedPatch(readGit, mergeBaseSha, options.headSha, maxBytes);
+  const isUtf8Blob = (sha: string) => blobIsUtf8(['--no-replace-objects', 'cat-file', 'blob', sha], cwd, env, 60_000);
+  return readPinnedPatch(readGit, isUtf8Blob, mergeBaseSha, options.headSha, maxBytes);
 }
 
 const EMPTY_TREE: Record<string, string> = {
@@ -259,8 +260,47 @@ async function refuseAttributeClassifiedBinaries(
   }
 }
 
+/**
+ * Git calls any content with a NUL byte binary, including a source file that
+ * an interpreter still runs. A binary change leaves review only when the blob
+ * the PR leaves behind (the old one for a deletion) is not valid UTF-8 text.
+ */
+async function refuseTextClassifiedBinaries(isUtf8Blob: (sha: string) => Promise<boolean>, diff: Diff): Promise<void> {
+  for (const file of diff.files.filter(candidate => candidate.binary)) {
+    if (await isUtf8Blob(file.blobSha!)) {
+      throw new Error(`Pinned PR file ${file.filename} is valid UTF-8 text that Git prints as binary, for example because it holds a NUL byte, so its change cannot be reviewed.`);
+    }
+  }
+}
+
+/**
+ * Stream a blob through a strict UTF-8 decoder and stop at the first invalid
+ * byte, so a real binary costs a few bytes and only text is read in full.
+ */
+function blobIsUtf8(args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    let invalid = false, timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, Math.max(timeoutMs, 0));
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (invalid) return;
+      try { decoder.decode(chunk, { stream: true }); }
+      catch { invalid = true; child.kill('SIGKILL'); }
+    });
+    child.once('error', () => { clearTimeout(timer); reject(new Error('Pinned PR blob could not be read.')); });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (invalid) return resolve(false);
+      if (timedOut || code !== 0) return reject(new Error('Pinned PR blob could not be read within its time bound.'));
+      try { decoder.decode(); resolve(true); } catch { resolve(false); }
+    });
+  });
+}
+
 async function readPinnedPatch(
   readGit: (args: string[], bound?: number) => Promise<string>,
+  isUtf8Blob: (sha: string) => Promise<boolean>,
   mergeBaseSha: string,
   headSha: string,
   maxBytes: number
@@ -291,6 +331,7 @@ async function readPinnedPatch(
   }
   const diff = parsePinnedPatch(rawDiff);
   await refuseAttributeClassifiedBinaries(readGit, emptyTree!, diff);
+  await refuseTextClassifiedBinaries(isUtf8Blob, diff);
   return { ...diff, mergeBaseSha };
 }
 
@@ -387,7 +428,8 @@ export async function loadHostedPinnedGitDiff(
         throw new Error('Hosted PR acquisition did not return the exact comparison commits.');
       }
     }
-    return await readPinnedPatch(readGit, options.expectedMergeBaseSha, options.headSha, maxBytes);
+    const isUtf8Blob = (sha: string) => blobIsUtf8([...argsPrefix, 'cat-file', 'blob', sha], cwd, env, deadline - Date.now());
+    return await readPinnedPatch(readGit, isUtf8Blob, options.expectedMergeBaseSha, options.headSha, maxBytes);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

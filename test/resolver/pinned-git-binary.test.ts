@@ -71,6 +71,48 @@ describe('pinned PR binary changes (RCL-243)', () => {
   });
 });
 
+describe('pinned binary changes whose content is text (RCL-243)', () => {
+  let cwd: string, baseSha: string;
+  const git = async (...args: string[]) => (await exec('git', args, { cwd, env })).stdout.trim();
+  // One NUL makes Git print a valid UTF-8 source file as binary.
+  const textWithNul = Buffer.from('const a = 1; // \0\nrun();\n');
+  const commitHead = async (path: string, content: Buffer): Promise<string> => {
+    await git('checkout', '-q', '--detach', baseSha);
+    await writeFile(join(cwd, path), content);
+    await git('add', '.'); await git('commit', '-qm', `head ${path}`);
+    return git('rev-parse', 'HEAD');
+  };
+  beforeAll(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'rcl-pinned-text-binary-'));
+    await git('init', '--template=', '-q');
+    await git('config', 'user.email', 'test@example.com');
+    await git('config', 'user.name', 'Test');
+    await git('remote', 'add', 'origin', 'git@github.com:o/r.git');
+    await writeFile(join(cwd, 'app.js'), 'const a = 1;\n');
+    await writeFile(join(cwd, 'asset.bin'), binary(3));
+    await writeFile(join(cwd, 'data.csv'), 'a,b\n1,2\n');
+    await git('add', '.'); await git('commit', '-qm', 'base');
+    baseSha = await git('rev-parse', 'HEAD');
+  });
+  afterAll(async () => { await rm(cwd, { recursive: true, force: true }); });
+
+  it.each([
+    { name: 'an added source file with a NUL byte', path: 'added.js', content: textWithNul },
+    { name: 'a modified source file with a NUL byte', path: 'app.js', content: textWithNul },
+    { name: 'a binary file replaced by text with a NUL byte', path: 'asset.bin', content: textWithNul },
+  ])('refuses $name', async ({ path, content }) => {
+    const headSha = await commitHead(path, content);
+    await expect(loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha }))
+      .rejects.toThrow(`${path} is valid UTF-8 text`);
+  });
+
+  it('leaves out a text file replaced by binary content', async () => {
+    const headSha = await commitHead('data.csv', binary(29));
+    const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
+    expect(diff.files).toEqual([expect.objectContaining({ filename: 'data.csv', binary: true, patch: '' })]);
+  });
+});
+
 describe('pinned binary block validation (RCL-243)', () => {
   const blob = 'd'.repeat(40);
   const header = `diff --git a/logo.png b/logo.png\nindex ${'e'.repeat(40)}..${blob} 100644\n`;
