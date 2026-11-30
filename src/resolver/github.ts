@@ -464,8 +464,9 @@ const MEBIBYTE = 1024 * 1024;
  * without downloading it.
  */
 async function describeBinarySize(octokit: Octokit, target: GitHubTarget, files: ChangedFile[]): Promise<string> {
+  // A deleted binary's listed blob is its old content, which the fetch reads too.
   const shas = files.filter(file => !file.patch && file.additions === 0 && file.deletions === 0 &&
-    file.status !== 'removed' && /^[a-f0-9]{40}$/.test(file.sha ?? '')).map(file => file.sha!);
+    /^[a-f0-9]{40}$/.test(file.sha ?? '')).map(file => file.sha!);
   try {
     let count = 0, bytes = 0;
     for (let start = 0; start < shas.length; start += 100) {

@@ -330,15 +330,17 @@ describe('binary files recorded in the evidence (RCL-243)', () => {
   });
 
   it('names the fetch bound and the binary size when the PR binaries do not fit the hosted fetch', async () => {
-    const files = ['a.png', 'b.png'].map((filename, index) => ({ filename, status: 'added', additions: 0, deletions: 0, sha: String(index + 1).repeat(40) }));
+    const files = [['a.png', 'added'], ['b.png', 'modified'], ['old.png', 'removed']].map(([filename, status], index) =>
+      ({ filename, status, additions: 0, deletions: 0, sha: String(index + 1).repeat(40) }));
     const f = fixture(files);
-    const graphql = vi.fn().mockResolvedValue({ repository: {
-      b0: { byteSize: 400 * 1024 * 1024, isBinary: true }, b1: { byteSize: 200 * 1024 * 1024, isBinary: true } } });
+    const graphql = vi.fn().mockResolvedValue({ repository: { b0: { byteSize: 400 * 1024 * 1024, isBinary: true },
+      b1: { byteSize: 150 * 1024 * 1024, isBinary: true }, b2: { byteSize: 50 * 1024 * 1024, isBinary: true } } });
     (f.client as unknown as { graphql: unknown }).graphql = graphql;
     vi.mocked(loadPinnedGitDiff).mockRejectedValue(new PinnedGitObjectsUnavailableError('missing objects'));
     vi.mocked(loadHostedPinnedGitDiff).mockRejectedValue(new HostedFetchBoundError('Hosted PR acquisition exceeded its 512 MB object storage bound.'));
     await expect(fetchPRDiff(target, undefined, f.client)).rejects.toThrow(
-      'Hosted PR acquisition exceeded its 512 MB object storage bound. The PR changes 2 binary files totalling 600.0 MB.');
+      'Hosted PR acquisition exceeded its 512 MB object storage bound. The PR changes 3 binary files totalling 600.0 MB.');
+    expect(graphql.mock.calls[0]?.[0]).toContain(`b2: object(oid: "${'3'.repeat(40)}")`);
   });
 
   it('records nothing for a PR without binaries', async () => {
