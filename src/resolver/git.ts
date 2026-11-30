@@ -121,6 +121,9 @@ export interface PinnedGitDiffOptions {
 /** Only unavailable local objects permit a hosted acquisition retry. */
 export class PinnedGitObjectsUnavailableError extends Error {}
 
+/** Hosted acquisition hit its storage or time bound; the message names the bound. */
+export class HostedFetchBoundError extends Error {}
+
 /** A pinned patch whose bytes cannot be decoded without replacement is not a lossless review input. */
 class PinnedPatchEncodingError extends Error {}
 
@@ -278,7 +281,10 @@ async function refuseTextClassifiedBinaries(isUtf8Blob: (sha: string) => Promise
  * Stream a blob through a strict UTF-8 decoder and stop at the first invalid
  * byte, so a real binary costs a few bytes and only text is read in full.
  */
-function blobIsUtf8(args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<boolean> {
+function blobIsUtf8(
+  args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
+  timeoutError = () => new Error('Pinned PR blob could not be read within its time bound.')
+): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -293,7 +299,8 @@ function blobIsUtf8(args: string[], cwd: string, env: NodeJS.ProcessEnv, timeout
     child.once('close', (code) => {
       clearTimeout(timer);
       if (invalid) return resolve(false);
-      if (timedOut || code !== 0) return reject(new Error('Pinned PR blob could not be read within its time bound.'));
+      if (timedOut) return reject(timeoutError());
+      if (code !== 0) return reject(new Error('Pinned PR blob could not be read.'));
       try { decoder.decode(); resolve(true); } catch { resolve(false); }
     });
   });
@@ -327,7 +334,8 @@ async function readPinnedPatch(
       '--find-renames=50%', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3',
       mergeBaseSha, headSha, '--'], maxBytes);
   } catch (error) {
-    if (error instanceof PinnedGitObjectsUnavailableError || error instanceof PinnedPatchEncodingError) throw error;
+    if (error instanceof PinnedGitObjectsUnavailableError || error instanceof PinnedPatchEncodingError ||
+      error instanceof HostedFetchBoundError) throw error;
     throw new Error(`Pinned PR diff could not be read within its ${maxBytes}-byte output bound.`);
   }
   const diff = parsePinnedPatch(rawDiff);
@@ -398,6 +406,8 @@ function isExactBinaryBlock(block: string, file: FileChange): boolean {
 
 const HOSTED_GIT_TIMEOUT_MS = 180_000;
 const HOSTED_GIT_STORAGE_BYTES = 512 * 1024 * 1024;
+const HOSTED_TIME_BOUND = `Hosted PR acquisition exceeded its ${HOSTED_GIT_TIMEOUT_MS / 1000}-second time bound.`;
+const HOSTED_STORAGE_BOUND = `Hosted PR acquisition exceeded its ${HOSTED_GIT_STORAGE_BYTES / 1024 / 1024} MB object storage bound.`;
 
 /**
  * Read GitHub's pinned comparison in a disposable object database. The API
@@ -448,7 +458,8 @@ export async function loadHostedPinnedGitDiff(
         throw new Error('Hosted PR acquisition did not return the exact comparison commits.');
       }
     }
-    const isUtf8Blob = (sha: string) => blobIsUtf8([...argsPrefix, 'cat-file', 'blob', sha], cwd, env, deadline - Date.now());
+    const isUtf8Blob = (sha: string) => blobIsUtf8([...argsPrefix, 'cat-file', 'blob', sha], cwd, env, deadline - Date.now(),
+      () => new HostedFetchBoundError(HOSTED_TIME_BOUND));
     return await readPinnedPatch(readGit, isUtf8Blob, options.expectedMergeBaseSha, options.headSha, maxBytes);
   } finally {
     await rm(cwd, { recursive: true, force: true });
@@ -474,7 +485,7 @@ async function repositoryBytes(directory: string): Promise<number> {
 async function runHostedGit(
   args: string[], cwd: string, env: NodeJS.ProcessEnv, deadline: number, maxBytes: number
 ): Promise<string> {
-  if (Date.now() >= deadline) throw new Error('Hosted PR acquisition exceeded its time bound.');
+  if (Date.now() >= deadline) throw new HostedFetchBoundError(HOSTED_TIME_BOUND);
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, { cwd, env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
@@ -509,11 +520,11 @@ async function runHostedGit(
       }
       diagnosticTail = diagnostic.slice(-128);
     });
-    const timer = setTimeout(() => stop('Hosted PR acquisition exceeded its time bound.'), deadline - Date.now());
+    const timer = setTimeout(() => stop(HOSTED_TIME_BOUND), deadline - Date.now());
     const monitor = setInterval(() => {
       if (storageCheck) return;
       storageCheck = repositoryBytes(cwd).then(bytes => {
-        if (bytes > HOSTED_GIT_STORAGE_BYTES) stop('Hosted PR acquisition exceeded its object storage bound.');
+        if (bytes > HOSTED_GIT_STORAGE_BYTES) stop(HOSTED_STORAGE_BOUND);
       }, () => stop('Hosted PR acquisition could not verify its object storage bound.')).finally(() => { storageCheck = undefined; });
     }, 100);
     child.once('error', () => { failure ??= 'Hosted PR Git process could not start.'; });
@@ -523,8 +534,9 @@ async function runHostedGit(
       void (async () => {
         await storageCheck;
         // Also check quick commands which completed between monitor ticks.
-        if (await repositoryBytes(cwd) > HOSTED_GIT_STORAGE_BYTES) failure ??= 'Hosted PR acquisition exceeded its object storage bound.';
-        if (failure || code !== 0) reject(new Error(failure ?? 'Hosted PR Git acquisition failed.'));
+        if (await repositoryBytes(cwd) > HOSTED_GIT_STORAGE_BYTES) failure ??= HOSTED_STORAGE_BOUND;
+        if (failure === HOSTED_TIME_BOUND || failure === HOSTED_STORAGE_BOUND) reject(new HostedFetchBoundError(failure));
+        else if (failure || code !== 0) reject(new Error(failure ?? 'Hosted PR Git acquisition failed.'));
         else {
           try { resolve(decodeGitText(Buffer.concat(chunks))); } catch (error) { reject(error); }
         }

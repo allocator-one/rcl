@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Octokit } from '@octokit/rest';
 import { fetchPRDiff } from '../../src/resolver/github.js';
-import { loadHostedPinnedGitDiff, loadPinnedGitDiff, PinnedGitObjectsUnavailableError } from '../../src/resolver/git.js';
+import { HostedFetchBoundError, loadHostedPinnedGitDiff, loadPinnedGitDiff, PinnedGitObjectsUnavailableError } from '../../src/resolver/git.js';
 import type { FileChange } from '../../src/resolver/types.js';
 import { resolveReviewTarget } from '../../src/resolver/target.js';
 import { buildRunHeader } from '../../src/report/run-header.js';
@@ -117,7 +117,6 @@ describe('authoritative PR patch acquisition', () => {
   });
 
   it.each([
-    { filename: 'logo.png', status: 'modified', raw: 'index eeeeeee..ddddddd 100644\nBinary files a/logo.png and b/logo.png differ\n' },
     { filename: 'renamed.ex', previous_filename: 'original.ex', status: 'renamed', raw: 'similarity index 100%\nrename from original.ex\nrename to renamed.ex\n' },
     { filename: 'script.sh', status: 'modified', raw: 'old mode 100644\nnew mode 100755\n' },
   ])('keeps patchless zero-line $filename changes remotely reviewable with blob binding', async ({ raw, ...file }) => {
@@ -138,18 +137,12 @@ describe('authoritative PR patch acquisition', () => {
   });
 
   it.each([
-    { name: 'a non-ASCII binary change', filename: 'caf\u00e9.png', status: 'modified',
-      raw: 'diff --git "a/caf\\303\\251.png" "b/caf\\303\\251.png"\nindex eeeeeee..ddddddd 100644\nBinary files "a/caf\\303\\251.png" and "b/caf\\303\\251.png" differ\n' },
     { name: 'a tab in a mode-only change', filename: 'a\tb.sh', status: 'modified',
       raw: 'diff --git "a/a\\tb.sh" "b/a\\tb.sh"\nold mode 100644\nnew mode 100755\n' },
     { name: 'a pure rename to a quoted name', filename: 'caf\u00e9.ex', previous_filename: 'cafe.ex', status: 'renamed',
       raw: 'diff --git a/cafe.ex "b/caf\\303\\251.ex"\nsimilarity index 100%\nrename from cafe.ex\nrename to "caf\\303\\251.ex"\n' },
-    { name: 'a name with a quote and a backslash', filename: 'we"ird\\.png', status: 'modified',
-      raw: 'diff --git "a/we\\"ird\\\\.png" "b/we\\"ird\\\\.png"\nindex eeeeeee..ddddddd 100644\nBinary files "a/we\\"ird\\\\.png" and "b/we\\"ird\\\\.png" differ\n' },
-    { name: 'a non-ASCII name Git left unquoted (core.quotepath=false)', filename: 'caf\u00e9.png', status: 'modified',
-      raw: 'diff --git a/caf\u00e9.png b/caf\u00e9.png\nindex eeeeeee..ddddddd 100644\nBinary files a/caf\u00e9.png and b/caf\u00e9.png differ\n' },
-    { name: 'a non-ASCII name with a tab under core.quotepath=false', filename: 'caf\u00e9\tx.png', status: 'modified',
-      raw: 'diff --git "a/caf\u00e9\\tx.png" "b/caf\u00e9\\tx.png"\nindex eeeeeee..ddddddd 100644\nBinary files "a/caf\u00e9\\tx.png" and "b/caf\u00e9\\tx.png" differ\n' },
+    { name: 'a non-ASCII rename Git left unquoted (core.quotepath=false)', filename: 'caf\u00e9.ex', previous_filename: 'cafe.ex', status: 'renamed',
+      raw: 'diff --git a/cafe.ex b/caf\u00e9.ex\nsimilarity index 100%\nrename from cafe.ex\nrename to caf\u00e9.ex\n' },
   ])('certifies a patchless change whose Git header quotes the path: $name', async ({ raw, name: _name, ...file }) => {
     const sha = 'd'.repeat(40);
     const f = fixture([{ ...file, additions: 0, deletions: 0, sha }], raw);
@@ -326,16 +319,26 @@ describe('binary files recorded in the evidence (RCL-243)', () => {
     expect(diff.metadata?.binaryFiles?.files[0]?.path).toBe('img/000.png');
   });
 
-  it('lists a certified binary from the API comparison but not a mode-only change', async () => {
+  it('reads a binary change from git even when the GitHub comparison prints it as binary', async () => {
     const sha = 'd'.repeat(40);
-    const f = fixture([
-      { filename: 'logo.png', status: 'modified', additions: 0, deletions: 0, sha },
-      { filename: 'script.sh', status: 'modified', additions: 0, deletions: 0, sha },
-    ], 'diff --git a/logo.png b/logo.png\nindex eeeeeee..ddddddd 100644\nBinary files a/logo.png and b/logo.png differ\n' +
-      'diff --git a/script.sh b/script.sh\nold mode 100644\nnew mode 100755\n');
+    const files = [{ filename: 'logo.png', status: 'added', additions: 0, deletions: 0, sha }];
+    const f = fixture(files, 'diff --git a/logo.png b/logo.png\nnew file mode 100644\nindex 0000000..ddddddd\nBinary files /dev/null and b/logo.png differ\n');
+    vi.mocked(loadPinnedGitDiff).mockResolvedValue({ source: 'local', files: [logo], rawDiff: 'full pinned patch', mergeBaseSha: mergeBase });
     const diff = await fetchPRDiff(target, undefined, f.client);
-    expect(loadPinnedGitDiff).not.toHaveBeenCalled();
+    expect(loadPinnedGitDiff).toHaveBeenCalledOnce();
     expect(diff.metadata?.binaryFiles).toEqual({ count: 1, files: [{ path: 'logo.png', blobSha: sha }] });
+  });
+
+  it('names the fetch bound and the binary size when the PR binaries do not fit the hosted fetch', async () => {
+    const files = ['a.png', 'b.png'].map((filename, index) => ({ filename, status: 'added', additions: 0, deletions: 0, sha: String(index + 1).repeat(40) }));
+    const f = fixture(files);
+    const graphql = vi.fn().mockResolvedValue({ repository: {
+      b0: { byteSize: 400 * 1024 * 1024, isBinary: true }, b1: { byteSize: 200 * 1024 * 1024, isBinary: true } } });
+    (f.client as unknown as { graphql: unknown }).graphql = graphql;
+    vi.mocked(loadPinnedGitDiff).mockRejectedValue(new PinnedGitObjectsUnavailableError('missing objects'));
+    vi.mocked(loadHostedPinnedGitDiff).mockRejectedValue(new HostedFetchBoundError('Hosted PR acquisition exceeded its 512 MB object storage bound.'));
+    await expect(fetchPRDiff(target, undefined, f.client)).rejects.toThrow(
+      'Hosted PR acquisition exceeded its 512 MB object storage bound. The PR changes 2 binary files totalling 600.0 MB.');
   });
 
   it('records nothing for a PR without binaries', async () => {

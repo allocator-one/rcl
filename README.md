@@ -223,20 +223,22 @@ rule, so it counts as "not generated" for the paths it might match. PR targets
 only: patch files and `--staged`/`--working-tree` carry no base to read from.
 
 **Binary files in a PR.** Images, archives and other binary files have no text
-for the council to read, so a PR target reviews only its text changes and never
-fails on its binaries. Each binary file stays in the diff by name, status and
-git blob id, so `diff_sha256` still changes with its content, and the report's
+for the council to read, so a PR target reviews only its text changes and leaves
+its binaries out. Each binary file stays in the diff by name, status and git blob
+id, so `diff_sha256` still changes with its content, and the report's
 `run.target.binary_files` records the count and up to 100 paths with their blob
-ids. When rcl reads the complete patch from git (a PR whose API patches are
-truncated, or an explicit `--max-review-chunks`), only the content decides what is
-binary: a `binary` or `-diff` rule in any `.gitattributes` does not take a text
-file out of review there. A `-diff` rule in `.git/info/attributes`, which Git always
-reads, makes the read fail instead. So does a file Git prints as binary whose new
-content (the old content for a deletion) is valid UTF-8 text, such as a source file
-with a NUL byte: it is text, so it cannot leave review. Because interpreters run
-arbitrary bytes in comments, a binary that stays in the tree is also refused when
-its name is a known source or text language or its mode is executable (100755);
-clear the executable bit on a data file such as a font to leave it out.
+ids. rcl never takes GitHub's word that a file is binary: a PR with a binary
+change is read from git (the local clone, or a bounded fetch of the PR commits),
+and only the content decides. A `binary` or `-diff` rule in any `.gitattributes`
+does not take a text file out of review; a `-diff` rule in `.git/info/attributes`,
+which Git always reads, makes the read fail instead. The review is also refused
+when a file Git prints as binary is valid UTF-8 text in the content the PR leaves
+behind (the old content for a deletion), such as a source file with a NUL byte,
+or, because interpreters run arbitrary bytes in comments, when a binary that
+stays in the tree has a known source or text name or an executable mode (100755).
+Clear the executable bit on a data file such as a font to leave it out. When the
+changed binaries do not fit the fetch (512 MB, 180 seconds), the refusal names
+the bound and the PR's binary size.
 
 | Flag | Description |
 | --- | --- |
