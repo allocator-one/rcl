@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { parseDiffFromString } from './local.js';
 import { parseUnifiedDiff } from '../prepare/unified-diff.js';
 import { binaryChangeLines } from './git-paths.js';
+import { detectLanguage } from '../prepare/language.js';
 import type { Diff, FileChange } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -353,6 +354,7 @@ export function parsePinnedPatch(rawDiff: string): Diff {
     if (ids) file.blobSha = /^0+$/.test(ids[2]!) ? ids[1]! : ids[2]!;
     if (/^Binary files /m.test(block)) {
       if (!isExactBinaryBlock(block, file)) throw new Error(`Pinned PR patch has a malformed binary change for ${file.filename}.`);
+      refuseRunnableBinary(block, file);
       file.binary = true;
       continue;
     }
@@ -364,6 +366,24 @@ export function parsePinnedPatch(rawDiff: string): Diff {
     }
   }
   return diff;
+}
+
+/**
+ * Interpreters accept arbitrary bytes in comments, so content alone cannot
+ * prove a file is not code. A binary that stays in the tree leaves review only
+ * when its name is no known source or text language and it is not executable.
+ * A deletion runs nothing, so it always leaves review.
+ */
+function refuseRunnableBinary(block: string, file: FileChange): void {
+  if (file.status === 'deleted') return;
+  const language = detectLanguage(file.filename);
+  if (language !== 'generic') {
+    throw new Error(`Pinned PR file ${file.filename} is ${language} source that Git prints as binary, so its change cannot be reviewed.`);
+  }
+  const mode = (/^new (?:file )?mode (\d+)$/m.exec(block) ?? /^index [0-9a-f]+\.\.[0-9a-f]+ (\d+)$/m.exec(block))?.[1];
+  if (mode === '100755') {
+    throw new Error(`Pinned PR file ${file.filename} is executable (mode 100755); clear its executable bit (git update-index --chmod=-x -- ${file.filename}) so the binary can be left out of review.`);
+  }
 }
 
 /**

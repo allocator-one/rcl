@@ -233,7 +233,10 @@ binary: a `binary` or `-diff` rule in any `.gitattributes` does not take a text
 file out of review there. A `-diff` rule in `.git/info/attributes`, which Git always
 reads, makes the read fail instead. So does a file Git prints as binary whose new
 content (the old content for a deletion) is valid UTF-8 text, such as a source file
-with a NUL byte: it is text, so it cannot leave review.
+with a NUL byte: it is text, so it cannot leave review. Because interpreters run
+arbitrary bytes in comments, a binary that stays in the tree is also refused when
+its name is a known source or text language or its mode is executable (100755);
+clear the executable bit on a data file such as a font to leave it out.
 
 | Flag | Description |
 | --- | --- |

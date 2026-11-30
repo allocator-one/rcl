@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadPinnedGitDiff, parsePinnedPatch } from '../../src/resolver/git.js';
@@ -91,9 +91,12 @@ describe('pinned binary changes whose content is text (RCL-243)', () => {
   const git = async (...args: string[]) => (await exec('git', args, { cwd, env })).stdout.trim();
   // One NUL makes Git print a valid UTF-8 source file as binary.
   const textWithNul = Buffer.from('const a = 1; // \0\nrun();\n');
-  const commitHead = async (path: string, content: Buffer): Promise<string> => {
+  // A stray invalid byte keeps a NUL-carrying source file from being valid UTF-8.
+  const sourceWithInvalidByte = Buffer.concat([textWithNul, Buffer.from([0xff, 0x0a])]);
+  const commitHead = async (path: string, content: Buffer, mode = 0o644): Promise<string> => {
     await git('checkout', '-q', '--detach', baseSha);
     await writeFile(join(cwd, path), content);
+    await chmod(join(cwd, path), mode);
     await git('add', '.'); await git('commit', '-qm', `head ${path}`);
     return git('rev-parse', 'HEAD');
   };
@@ -103,7 +106,7 @@ describe('pinned binary changes whose content is text (RCL-243)', () => {
     await git('config', 'user.email', 'test@example.com');
     await git('config', 'user.name', 'Test');
     await git('remote', 'add', 'origin', 'git@github.com:o/r.git');
-    await writeFile(join(cwd, 'app.js'), 'const a = 1;\n');
+    await writeFile(join(cwd, 'app.cfg'), 'const a = 1;\n');
     await writeFile(join(cwd, 'asset.bin'), binary(3));
     await writeFile(join(cwd, 'data.csv'), 'a,b\n1,2\n');
     await git('add', '.'); await git('commit', '-qm', 'base');
@@ -112,13 +115,25 @@ describe('pinned binary changes whose content is text (RCL-243)', () => {
   afterAll(async () => { await rm(cwd, { recursive: true, force: true }); });
 
   it.each([
-    { name: 'an added source file with a NUL byte', path: 'added.js', content: textWithNul },
-    { name: 'a modified source file with a NUL byte', path: 'app.js', content: textWithNul },
+    { name: 'an added text file with a NUL byte', path: 'added.cfg', content: textWithNul },
+    { name: 'a modified text file with a NUL byte', path: 'app.cfg', content: textWithNul },
     { name: 'a binary file replaced by text with a NUL byte', path: 'asset.bin', content: textWithNul },
   ])('refuses $name', async ({ path, content }) => {
     const headSha = await commitHead(path, content);
     await expect(loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha }))
       .rejects.toThrow(`${path} is valid UTF-8 text`);
+  });
+
+  it('refuses a source file that is not valid UTF-8', async () => {
+    const headSha = await commitHead('bundle.js', sourceWithInvalidByte);
+    await expect(loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha }))
+      .rejects.toThrow('bundle.js is javascript source');
+  });
+
+  it('refuses an executable binary and says how to clear its bit', async () => {
+    const headSha = await commitHead('tool.bin', binary(31), 0o755);
+    await expect(loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha }))
+      .rejects.toThrow('tool.bin is executable (mode 100755); clear its executable bit');
   });
 
   it('leaves out a text file replaced by binary content', async () => {
@@ -130,6 +145,21 @@ describe('pinned binary changes whose content is text (RCL-243)', () => {
 
 describe('pinned binary block validation (RCL-243)', () => {
   const blob = 'd'.repeat(40);
+  const ids = `${'e'.repeat(40)}..${blob}`;
+
+  it.each([
+    { name: 'a mode change to executable', raw: `diff --git a/logo.png b/logo.png\nold mode 100644\nnew mode 100755\nindex ${ids}\nBinary files a/logo.png and b/logo.png differ\n` },
+    { name: 'an executable modified in place', raw: `diff --git a/logo.png b/logo.png\nindex ${ids} 100755\nBinary files a/logo.png and b/logo.png differ\n` },
+    { name: 'an added executable', raw: `diff --git a/logo.png b/logo.png\nnew file mode 100755\nindex ${'0'.repeat(40)}..${blob}\nBinary files /dev/null and b/logo.png differ\n` },
+  ])('refuses $name', ({ raw }) => {
+    expect(() => parsePinnedPatch(raw)).toThrow('logo.png is executable (mode 100755)');
+  });
+
+  it('leaves out the deletion of an executable source-named binary', () => {
+    const raw = `diff --git a/run.sh b/run.sh\ndeleted file mode 100755\nindex ${blob}..${'0'.repeat(40)}\nBinary files a/run.sh and /dev/null differ\n`;
+    expect(parsePinnedPatch(raw).files).toEqual([expect.objectContaining({ filename: 'run.sh', binary: true })]);
+  });
+
   const header = `diff --git a/logo.png b/logo.png\nindex ${'e'.repeat(40)}..${blob} 100644\n`;
 
   it.each([
@@ -185,10 +215,10 @@ describe('pinned binary detection ignores reader-local Git settings (RCL-243)', 
     await git('config', 'user.email', 'test@example.com');
     await git('config', 'user.name', 'Test');
     await git('remote', 'add', 'origin', 'git@github.com:o/r.git');
-    await writeFile(join(cwd, 'source.ex'), 'old\n');
+    await writeFile(join(cwd, 'source.txt'), 'old\n');
     await git('add', '.'); await git('commit', '-qm', 'base');
     baseSha = await git('rev-parse', 'HEAD');
-    await writeFile(join(cwd, 'source.ex'), 'new\n');
+    await writeFile(join(cwd, 'source.txt'), 'new\n');
     await git('add', '.'); await git('commit', '-qm', 'head');
     headSha = await git('rev-parse', 'HEAD');
   });
@@ -200,11 +230,11 @@ describe('pinned binary detection ignores reader-local Git settings (RCL-243)', 
   it('reviews a text change that a global attributes file marks -diff', async () => {
     const previous = process.env.XDG_CONFIG_HOME;
     await mkdir(join(home, 'git'), { recursive: true });
-    await writeFile(join(home, 'git', 'attributes'), '*.ex -diff\n');
+    await writeFile(join(home, 'git', 'attributes'), '*.txt -diff\n');
     process.env.XDG_CONFIG_HOME = home;
     try {
       const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
-      expect(diff.files[0]).toMatchObject({ filename: 'source.ex', patch: '@@ -1 +1 @@\n-old\n+new\n' });
+      expect(diff.files[0]).toMatchObject({ filename: 'source.txt', patch: '@@ -1 +1 @@\n-old\n+new\n' });
       expect(diff.files[0]?.binary).toBeUndefined();
     } finally {
       if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous;
@@ -215,7 +245,7 @@ describe('pinned binary detection ignores reader-local Git settings (RCL-243)', 
     await git('config', 'core.bigFileThreshold', '1');
     try {
       const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
-      expect(diff.files[0]).toMatchObject({ filename: 'source.ex', patch: '@@ -1 +1 @@\n-old\n+new\n' });
+      expect(diff.files[0]).toMatchObject({ filename: 'source.txt', patch: '@@ -1 +1 @@\n-old\n+new\n' });
       expect(diff.files[0]?.binary).toBeUndefined();
     } finally {
       await git('config', '--unset', 'core.bigFileThreshold');
@@ -224,7 +254,7 @@ describe('pinned binary detection ignores reader-local Git settings (RCL-243)', 
 
   it('refuses a patch whose binary classification comes from info/attributes', async () => {
     await mkdir(join(cwd, '.git', 'info'), { recursive: true });
-    await writeFile(join(cwd, '.git', 'info', 'attributes'), '*.ex -diff\n');
+    await writeFile(join(cwd, '.git', 'info', 'attributes'), '*.txt -diff\n');
     try {
       await expect(loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha }))
         .rejects.toThrow('binary classification');
