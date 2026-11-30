@@ -176,7 +176,7 @@ export async function loadPinnedGitDiff(options: PinnedGitDiffOptions): Promise<
   // the separately bounded hosted reader is the only acquisition path.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(env, { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
-    GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' });
   const readGit = async (args: string[], bound = 16_384): Promise<string> => {
     try {
@@ -231,18 +231,46 @@ const EMPTY_TREE: Record<string, string> = {
   sha256: '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321',
 };
 
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
+// Windows command lines are the tightest limit; stay well below it.
+const ATTRIBUTE_CHECK_BATCH = 50;
+
+/**
+ * Git still reads `$GIT_DIR/info/attributes`, which no option disables. A
+ * `-diff` or `binary` rule there prints a text change as binary, so a binary
+ * path that carries a `diff` attribute fails closed instead of leaving review.
+ */
+async function refuseAttributeClassifiedBinaries(
+  readGit: (args: string[], bound?: number) => Promise<string>,
+  emptyTree: string,
+  diff: Diff
+): Promise<void> {
+  const paths = [...new Set(diff.files.filter(file => file.binary).flatMap(file =>
+    file.previousFilename === undefined ? [file.filename] : [file.filename, file.previousFilename]))];
+  for (let start = 0; start < paths.length; start += ATTRIBUTE_CHECK_BATCH) {
+    const batch = paths.slice(start, start + ATTRIBUTE_CHECK_BATCH);
+    const fields = (await readGit([`--attr-source=${emptyTree}`, 'check-attr', '-z', 'diff', '--', ...batch], 1024 * 1024)).split('\0');
+    // Each record is path, attribute, value; the output ends with a NUL.
+    for (let index = 2; index < fields.length; index += 3) {
+      if (fields[index] !== 'unspecified') {
+        throw new Error('A pinned PR file has a Git binary classification set by a diff attribute outside the repository tree, so its content cannot be shown to be binary; remove the rule from .git/info/attributes.');
+      }
+    }
+  }
+}
+
 async function readPinnedPatch(
   readGit: (args: string[], bound?: number) => Promise<string>,
   mergeBaseSha: string,
   headSha: string,
   maxBytes: number
 ): Promise<Diff & { mergeBaseSha: string }> {
-  let rawDiff: string;
+  let rawDiff: string, emptyTree: string | undefined;
   try {
     // A .gitattributes `binary` or `-diff` would print a text change as binary
     // and so hide it from review. Reading attributes from the empty tree
     // leaves only the content to decide what is binary.
-    const emptyTree = EMPTY_TREE[(await readGit(['rev-parse', '--show-object-format'])).trim()];
+    emptyTree = EMPTY_TREE[(await readGit(['rev-parse', '--show-object-format'])).trim()];
     if (emptyTree === undefined) throw new Error('unknown object format');
     // diff.relative and diff.ignoreSubmodules would silently drop files from a
     // "complete" patch, so the reader's own configuration must not decide.
@@ -250,7 +278,10 @@ async function readPinnedPatch(
     // is ASCII and a raw U+FFFD can only be lossy decoding, never a filename.
     // Without --binary a binary change is one `Binary files … differ` line,
     // so binary content neither enters review nor spends the byte bound.
-    rawDiff = await readGit([`--attr-source=${emptyTree}`, '-c', 'core.quotepath=true', '-c', 'diff.algorithm=myers',
+    // The global attributes file and Git's size threshold would otherwise
+    // reclassify text too; both are pinned to a reader-independent value.
+    rawDiff = await readGit([`--attr-source=${emptyTree}`, '-c', `core.attributesFile=${NULL_DEVICE}`,
+      '-c', 'core.bigFileThreshold=512m', '-c', 'core.quotepath=true', '-c', 'diff.algorithm=myers',
       '-c', 'diff.indentHeuristic=true', '-c', 'diff.relative=false', 'diff', '--ignore-submodules=none', '--no-color', '--no-ext-diff', '--no-textconv',
       '--find-renames=50%', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3',
       mergeBaseSha, headSha, '--'], maxBytes);
@@ -258,7 +289,9 @@ async function readPinnedPatch(
     if (error instanceof PinnedGitObjectsUnavailableError || error instanceof PinnedPatchEncodingError) throw error;
     throw new Error(`Pinned PR diff could not be read within its ${maxBytes}-byte output bound.`);
   }
-  return { ...parsePinnedPatch(rawDiff), mergeBaseSha };
+  const diff = parsePinnedPatch(rawDiff);
+  await refuseAttributeClassifiedBinaries(readGit, emptyTree!, diff);
+  return { ...diff, mergeBaseSha };
 }
 
 /**
@@ -329,7 +362,7 @@ export async function loadHostedPinnedGitDiff(
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-    GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'https', GIT_CONFIG_COUNT: '0' });
+    GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'https', GIT_CONFIG_COUNT: '0', GIT_ATTR_NOSYSTEM: '1' });
   const token = options.token?.trim();
   if (token) Object.assign(env, { GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: `http.${origin}.extraHeader`,

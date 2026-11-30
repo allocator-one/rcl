@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadPinnedGitDiff, parsePinnedPatch } from '../../src/resolver/git.js';
@@ -114,6 +114,65 @@ describe('pinned binary detection ignores .gitattributes (RCL-243)', () => {
       const file = diff.files.find(candidate => candidate.filename === name);
       expect(file).toMatchObject({ patch: '@@ -1 +1 @@\n-old\n+new\n' });
       expect(file?.binary).toBeUndefined();
+    }
+  });
+});
+
+describe('pinned binary detection ignores reader-local Git settings (RCL-243)', () => {
+  let cwd: string, baseSha: string, headSha: string, home: string;
+  const git = async (...args: string[]) => (await exec('git', args, { cwd, env })).stdout.trim();
+  beforeAll(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'rcl-pinned-local-'));
+    home = await mkdtemp(join(tmpdir(), 'rcl-pinned-home-'));
+    await git('init', '--template=', '-q');
+    await git('config', 'user.email', 'test@example.com');
+    await git('config', 'user.name', 'Test');
+    await git('remote', 'add', 'origin', 'git@github.com:o/r.git');
+    await writeFile(join(cwd, 'source.ex'), 'old\n');
+    await git('add', '.'); await git('commit', '-qm', 'base');
+    baseSha = await git('rev-parse', 'HEAD');
+    await writeFile(join(cwd, 'source.ex'), 'new\n');
+    await git('add', '.'); await git('commit', '-qm', 'head');
+    headSha = await git('rev-parse', 'HEAD');
+  });
+  afterAll(async () => {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it('reviews a text change that a global attributes file marks -diff', async () => {
+    const previous = process.env.XDG_CONFIG_HOME;
+    await mkdir(join(home, 'git'), { recursive: true });
+    await writeFile(join(home, 'git', 'attributes'), '*.ex -diff\n');
+    process.env.XDG_CONFIG_HOME = home;
+    try {
+      const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
+      expect(diff.files[0]).toMatchObject({ filename: 'source.ex', patch: '@@ -1 +1 @@\n-old\n+new\n' });
+      expect(diff.files[0]?.binary).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous;
+    }
+  });
+
+  it('reviews a text change when core.bigFileThreshold is set below its size', async () => {
+    await git('config', 'core.bigFileThreshold', '1');
+    try {
+      const diff = await loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha });
+      expect(diff.files[0]).toMatchObject({ filename: 'source.ex', patch: '@@ -1 +1 @@\n-old\n+new\n' });
+      expect(diff.files[0]?.binary).toBeUndefined();
+    } finally {
+      await git('config', '--unset', 'core.bigFileThreshold');
+    }
+  });
+
+  it('refuses a patch whose binary classification comes from info/attributes', async () => {
+    await mkdir(join(cwd, '.git', 'info'), { recursive: true });
+    await writeFile(join(cwd, '.git', 'info', 'attributes'), '*.ex -diff\n');
+    try {
+      await expect(loadPinnedGitDiff({ cwd, owner: 'o', repo: 'r', baseSha, headSha }))
+        .rejects.toThrow('binary classification');
+    } finally {
+      await rm(join(cwd, '.git', 'info', 'attributes'));
     }
   });
 });
