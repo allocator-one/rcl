@@ -217,7 +217,7 @@ describe('fetchPRDiff', () => {
     const compare = vi.fn().mockResolvedValueOnce({
       data: { files: [{ filename: 'app.bin', status: 'modified', additions: 0, deletions: 0, sha: 'd'.repeat(40) }] },
     }).mockResolvedValueOnce({ data: new ReadableStream<Uint8Array>({ start(controller) {
-      controller.enqueue(Buffer.from('diff --git a/app.bin b/app.bin\nold mode 100644\nnew mode 100755\n'));
+      controller.enqueue(Buffer.from('diff --git a/app.bin b/app.bin\nold mode 100755\nnew mode 100644\n'));
       controller.close();
     } }) });
     const octokit = { pulls: { get: vi.fn().mockResolvedValue(pr) }, repos: { compareCommitsWithBasehead: compare } } as unknown as Octokit;

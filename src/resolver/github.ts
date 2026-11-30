@@ -448,9 +448,11 @@ function certifiesMetadataChange(file: ChangedFile, body: string): boolean {
   const lines = body.split('\n');
   if (lines.pop() !== '') return false;
   if (lines.length === 2 && /^old mode [0-7]{6}$/.test(lines[0]!) && /^new mode [0-7]{6}$/.test(lines[1]!)) {
-    return file.status === 'modified' && lines[0]!.slice(9) !== lines[1]!.slice(9);
+    // A new executable bit could make a binary runnable; git checks its content.
+    return file.status === 'modified' && lines[0]!.slice(9) !== lines[1]!.slice(9) && lines[1]!.slice(9) !== '100755';
   }
-  return file.status === 'renamed' && file.previous_filename !== undefined && lines.length === 3 &&
+  // A source name could make a binary runnable; git checks its content.
+  return file.status === 'renamed' && detectLanguage(file.filename) === 'generic' && file.previous_filename !== undefined && lines.length === 3 &&
     lines[0] === 'similarity index 100%' && lines[1]!.startsWith('rename from ') &&
     gitPathForms(file.previous_filename).includes(lines[1]!.slice(12)) &&
     lines[2]!.startsWith('rename to ') && gitPathForms(file.filename).includes(lines[2]!.slice(10));

@@ -338,10 +338,37 @@ async function readPinnedPatch(
       error instanceof HostedFetchBoundError) throw error;
     throw new Error(`Pinned PR diff could not be read within its ${maxBytes}-byte output bound.`);
   }
-  const diff = parsePinnedPatch(rawDiff);
+  const { diff, metadataChecks } = parsePinnedBlocks(rawDiff);
   await refuseAttributeClassifiedBinaries(readGit, emptyTree!, diff);
   await refuseTextClassifiedBinaries(isUtf8Blob, diff);
+  await refuseRunnableMetadataChanges(readGit, emptyTree!, headSha, metadataChecks);
   return { ...diff, mergeBaseSha };
+}
+
+/** A content-free change that gives its blob a source name or the executable bit. */
+interface MetadataCheck { file: FileChange; refusal: string }
+
+/**
+ * A pure rename or mode change carries no content diff, so Git never says
+ * whether its blob is binary. Diffing each affected head blob against the
+ * empty tree reads only those blobs, under the same pinned attributes and
+ * size threshold as the patch, and Git prints a binary as `-\t-`.
+ */
+async function refuseRunnableMetadataChanges(
+  readGit: (args: string[], bound?: number) => Promise<string>,
+  emptyTree: string,
+  headSha: string,
+  checks: MetadataCheck[]
+): Promise<void> {
+  for (let start = 0; start < checks.length; start += ATTRIBUTE_CHECK_BATCH) {
+    const batch = checks.slice(start, start + ATTRIBUTE_CHECK_BATCH);
+    const records = (await readGit([`--attr-source=${emptyTree}`, '--literal-pathspecs', '-c', `core.attributesFile=${NULL_DEVICE}`,
+      '-c', 'core.bigFileThreshold=512m', 'diff', '--no-ext-diff', '--no-textconv', '--numstat', '-z',
+      emptyTree, headSha, '--', ...batch.map(check => check.file.filename)], 1024 * 1024)).split('\0').filter(Boolean);
+    const binaryPaths = new Set(records.filter(record => record.startsWith('-\t-\t')).map(record => record.slice(4)));
+    const refused = batch.find(check => binaryPaths.has(check.file.filename));
+    if (refused) throw new Error(refused.refusal);
+  }
 }
 
 /**
@@ -349,6 +376,10 @@ async function readPinnedPatch(
  * exactly one file. A binary block becomes a patchless file bound to its blob id.
  */
 export function parsePinnedPatch(rawDiff: string): Diff {
+  return parsePinnedBlocks(rawDiff).diff;
+}
+
+function parsePinnedBlocks(rawDiff: string): { diff: Diff; metadataChecks: MetadataCheck[] } {
   // The parser proves each header against its path metadata (or exact
   // same-path symmetry). Counting blocks alone cannot detect wrong identities.
   const diff = parseDiffFromString(rawDiff);
@@ -356,6 +387,7 @@ export function parsePinnedPatch(rawDiff: string): Diff {
   if (blocks.length !== diff.files.length || new Set(diff.files.map(file => file.filename)).size !== blocks.length) {
     throw new Error('Pinned PR patch parsing was incomplete; unsupported or ambiguous filenames cannot be skipped.');
   }
+  const metadataChecks: MetadataCheck[] = [];
   for (const [index, file] of diff.files.entries()) {
     const block = blocks[index]!;
     const ids = /^index ([a-f0-9]+)\.\.([a-f0-9]+)/m.exec(block);
@@ -366,6 +398,10 @@ export function parsePinnedPatch(rawDiff: string): Diff {
       file.binary = true;
       continue;
     }
+    if (file.patch === '' && file.status !== 'deleted') {
+      const refusal = runnableBinaryRefusal(file.filename, /^new mode (\d+)$/m.exec(block)?.[1], file.status === 'renamed');
+      if (refusal) metadataChecks.push({ file, refusal });
+    }
     if (file.patch) {
       if (!parseUnifiedDiff(file.patch).ok) throw new Error(`Pinned PR patch is incomplete for ${file.filename}.`);
       const lines = file.patch.split('\n');
@@ -373,7 +409,7 @@ export function parsePinnedPatch(rawDiff: string): Diff {
       file.deletions = lines.filter(line => line.startsWith('-')).length;
     }
   }
-  return diff;
+  return { diff, metadataChecks };
 }
 
 /**
@@ -384,14 +420,25 @@ export function parsePinnedPatch(rawDiff: string): Diff {
  */
 function refuseRunnableBinary(block: string, file: FileChange): void {
   if (file.status === 'deleted') return;
-  const language = detectLanguage(file.filename);
-  if (language !== 'generic') {
-    throw new Error(`Pinned PR file ${file.filename} is ${language} source that Git prints as binary, so its change cannot be reviewed.`);
-  }
   const mode = (/^new (?:file )?mode (\d+)$/m.exec(block) ?? /^index [0-9a-f]+\.\.[0-9a-f]+ (\d+)$/m.exec(block))?.[1];
-  if (mode === '100755') {
-    throw new Error(`Pinned PR file ${file.filename} is executable (mode 100755); clear its executable bit (git update-index --chmod=-x -- ${file.filename}) so the binary can be left out of review.`);
+  const refusal = runnableBinaryRefusal(file.filename, mode);
+  if (refusal) throw new Error(refusal);
+}
+
+/**
+ * Why a binary at this path and mode cannot leave review, if it cannot. A
+ * mode change alone keeps its path, so only a content change or a rename
+ * checks the name.
+ */
+export function runnableBinaryRefusal(filename: string, mode: string | undefined, checkName = true): string | undefined {
+  const language = detectLanguage(filename);
+  if (checkName && language !== 'generic') {
+    return `Pinned PR file ${filename} is ${language} source that Git prints as binary, so its change cannot be reviewed; keep the binary under a generic name.`;
   }
+  if (mode === '100755') {
+    return `Pinned PR file ${filename} is executable (mode 100755); clear its executable bit (git update-index --chmod=-x -- ${filename}) so the binary can be left out of review.`;
+  }
+  return undefined;
 }
 
 /**

@@ -117,8 +117,8 @@ describe('authoritative PR patch acquisition', () => {
   });
 
   it.each([
-    { filename: 'renamed.ex', previous_filename: 'original.ex', status: 'renamed', raw: 'similarity index 100%\nrename from original.ex\nrename to renamed.ex\n' },
-    { filename: 'script.sh', status: 'modified', raw: 'old mode 100644\nnew mode 100755\n' },
+    { filename: 'renamed.dat', previous_filename: 'original.dat', status: 'renamed', raw: 'similarity index 100%\nrename from original.dat\nrename to renamed.dat\n' },
+    { filename: 'script.sh', status: 'modified', raw: 'old mode 100755\nnew mode 100644\n' },
   ])('keeps patchless zero-line $filename changes remotely reviewable with blob binding', async ({ raw, ...file }) => {
     const sha = 'd'.repeat(40);
     const f = fixture([{ ...file, additions: 0, deletions: 0, sha }],
@@ -138,11 +138,11 @@ describe('authoritative PR patch acquisition', () => {
 
   it.each([
     { name: 'a tab in a mode-only change', filename: 'a\tb.sh', status: 'modified',
-      raw: 'diff --git "a/a\\tb.sh" "b/a\\tb.sh"\nold mode 100644\nnew mode 100755\n' },
-    { name: 'a pure rename to a quoted name', filename: 'caf\u00e9.ex', previous_filename: 'cafe.ex', status: 'renamed',
-      raw: 'diff --git a/cafe.ex "b/caf\\303\\251.ex"\nsimilarity index 100%\nrename from cafe.ex\nrename to "caf\\303\\251.ex"\n' },
-    { name: 'a non-ASCII rename Git left unquoted (core.quotepath=false)', filename: 'caf\u00e9.ex', previous_filename: 'cafe.ex', status: 'renamed',
-      raw: 'diff --git a/cafe.ex b/caf\u00e9.ex\nsimilarity index 100%\nrename from cafe.ex\nrename to caf\u00e9.ex\n' },
+      raw: 'diff --git "a/a\\tb.sh" "b/a\\tb.sh"\nold mode 100755\nnew mode 100644\n' },
+    { name: 'a pure rename to a quoted name', filename: 'caf\u00e9.dat', previous_filename: 'cafe.dat', status: 'renamed',
+      raw: 'diff --git a/cafe.dat "b/caf\\303\\251.dat"\nsimilarity index 100%\nrename from cafe.dat\nrename to "caf\\303\\251.dat"\n' },
+    { name: 'a non-ASCII rename Git left unquoted (core.quotepath=false)', filename: 'caf\u00e9.dat', previous_filename: 'cafe.dat', status: 'renamed',
+      raw: 'diff --git a/cafe.dat b/caf\u00e9.dat\nsimilarity index 100%\nrename from cafe.dat\nrename to caf\u00e9.dat\n' },
   ])('certifies a patchless change whose Git header quotes the path: $name', async ({ raw, name: _name, ...file }) => {
     const sha = 'd'.repeat(40);
     const f = fixture([{ ...file, additions: 0, deletions: 0, sha }], raw);
@@ -151,6 +151,17 @@ describe('authoritative PR patch acquisition', () => {
     expect(diff.files[0]).toMatchObject({ filename: file.filename, additions: 0, deletions: 0, patch: '', blobSha: sha });
     expect(loadPinnedGitDiff).not.toHaveBeenCalled();
     expect(loadHostedPinnedGitDiff).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'a pure rename to a source path', filename: 'run.sh', previous_filename: 'payload.bin', status: 'renamed',
+      raw: 'diff --git a/payload.bin b/run.sh\nsimilarity index 100%\nrename from payload.bin\nrename to run.sh\n' },
+    { name: 'a mode change to executable', filename: 'payload.bin', status: 'modified',
+      raw: 'diff --git a/payload.bin b/payload.bin\nold mode 100644\nnew mode 100755\n' },
+  ])('reads $name from git, where a binary is refused (RCL-260)', async ({ raw, name: _name, ...file }) => {
+    const f = fixture([{ ...file, additions: 0, deletions: 0, sha: 'd'.repeat(40) }], raw);
+    await fetchPRDiff(target, undefined, f.client);
+    expect(loadPinnedGitDiff).toHaveBeenCalledOnce();
   });
 
   it.each([
