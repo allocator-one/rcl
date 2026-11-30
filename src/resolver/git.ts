@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseDiffFromString } from './local.js';
 import { parseUnifiedDiff } from '../prepare/unified-diff.js';
-import type { Diff } from './types.js';
+import { binaryChangeLines } from './git-paths.js';
+import { detectLanguage } from '../prepare/language.js';
+import type { Diff, FileChange } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -119,6 +121,9 @@ export interface PinnedGitDiffOptions {
 /** Only unavailable local objects permit a hosted acquisition retry. */
 export class PinnedGitObjectsUnavailableError extends Error {}
 
+/** Hosted acquisition hit its storage or time bound; the message names the bound. */
+export class HostedFetchBoundError extends Error {}
+
 /** A pinned patch whose bytes cannot be decoded without replacement is not a lossless review input. */
 class PinnedPatchEncodingError extends Error {}
 
@@ -175,7 +180,7 @@ export async function loadPinnedGitDiff(options: PinnedGitDiffOptions): Promise<
   // the separately bounded hosted reader is the only acquisition path.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(env, { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
-    GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' });
   const readGit = async (args: string[], bound = 16_384): Promise<string> => {
     try {
@@ -222,32 +227,128 @@ export async function loadPinnedGitDiff(options: PinnedGitDiffOptions): Promise<
   if (options.expectedMergeBaseSha !== undefined && options.expectedMergeBaseSha !== mergeBaseSha) {
     throw new Error('Pinned PR merge base disagrees with the exact GitHub comparison.');
   }
-  return readPinnedPatch(readGit, mergeBaseSha, options.headSha, maxBytes);
+  const isUtf8Blob = (sha: string) => blobIsUtf8(['--no-replace-objects', 'cat-file', 'blob', sha], cwd, env, 60_000);
+  return readPinnedPatch(readGit, isUtf8Blob, mergeBaseSha, options.headSha, maxBytes);
+}
+
+const EMPTY_TREE: Record<string, string> = {
+  sha1: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  sha256: '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321',
+};
+
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
+// Windows command lines are the tightest limit; stay well below it.
+const ATTRIBUTE_CHECK_BATCH = 50;
+
+/**
+ * Git still reads `$GIT_DIR/info/attributes`, which no option disables. A
+ * `-diff` or `binary` rule there prints a text change as binary, so a binary
+ * path that carries a `diff` attribute fails closed instead of leaving review.
+ */
+async function refuseAttributeClassifiedBinaries(
+  readGit: (args: string[], bound?: number) => Promise<string>,
+  emptyTree: string,
+  diff: Diff
+): Promise<void> {
+  const paths = [...new Set(diff.files.filter(file => file.binary).flatMap(file =>
+    file.previousFilename === undefined ? [file.filename] : [file.filename, file.previousFilename]))];
+  for (let start = 0; start < paths.length; start += ATTRIBUTE_CHECK_BATCH) {
+    const batch = paths.slice(start, start + ATTRIBUTE_CHECK_BATCH);
+    const fields = (await readGit([`--attr-source=${emptyTree}`, '-c', `core.attributesFile=${NULL_DEVICE}`, 'check-attr', '-z', 'diff', '--', ...batch], 1024 * 1024)).split('\0');
+    // Each record is path, attribute, value; the output ends with a NUL.
+    for (let index = 2; index < fields.length; index += 3) {
+      if (fields[index] !== 'unspecified') {
+        throw new Error('A pinned PR file has a Git binary classification set by a diff attribute outside the repository tree, so its content cannot be shown to be binary; remove the rule from .git/info/attributes.');
+      }
+    }
+  }
+}
+
+/**
+ * Git calls any content with a NUL byte binary, including a source file that
+ * an interpreter still runs. A binary change leaves review only when the blob
+ * the PR leaves behind (the old one for a deletion) is not valid UTF-8 text.
+ */
+async function refuseTextClassifiedBinaries(isUtf8Blob: (sha: string) => Promise<boolean>, diff: Diff): Promise<void> {
+  for (const file of diff.files.filter(candidate => candidate.binary)) {
+    if (await isUtf8Blob(file.blobSha!)) {
+      throw new Error(`Pinned PR file ${file.filename} is valid UTF-8 text that Git prints as binary, for example because it holds a NUL byte, so its change cannot be reviewed.`);
+    }
+  }
+}
+
+/**
+ * Stream a blob through a strict UTF-8 decoder and stop at the first invalid
+ * byte, so a real binary costs a few bytes and only text is read in full.
+ */
+function blobIsUtf8(
+  args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
+  timeoutError = () => new Error('Pinned PR blob could not be read within its time bound.')
+): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    let invalid = false, timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, Math.max(timeoutMs, 0));
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (invalid) return;
+      try { decoder.decode(chunk, { stream: true }); }
+      catch { invalid = true; child.kill('SIGKILL'); }
+    });
+    child.once('error', () => { clearTimeout(timer); reject(new Error('Pinned PR blob could not be read.')); });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (invalid) return resolve(false);
+      if (timedOut) return reject(timeoutError());
+      if (code !== 0) return reject(new Error('Pinned PR blob could not be read.'));
+      try { decoder.decode(); resolve(true); } catch { resolve(false); }
+    });
+  });
 }
 
 async function readPinnedPatch(
   readGit: (args: string[], bound?: number) => Promise<string>,
+  isUtf8Blob: (sha: string) => Promise<boolean>,
   mergeBaseSha: string,
   headSha: string,
   maxBytes: number
 ): Promise<Diff & { mergeBaseSha: string }> {
-  let rawDiff: string;
+  let rawDiff: string, emptyTree: string | undefined;
   try {
+    // A .gitattributes `binary` or `-diff` would print a text change as binary
+    // and so hide it from review. Reading attributes from the empty tree
+    // leaves only the content to decide what is binary.
+    emptyTree = EMPTY_TREE[(await readGit(['rev-parse', '--show-object-format'])).trim()];
+    if (emptyTree === undefined) throw new Error('unknown object format');
     // diff.relative and diff.ignoreSubmodules would silently drop files from a
     // "complete" patch, so the reader's own configuration must not decide.
     // quotepath on makes Git C-quote every non-ASCII byte, so an unquoted path
     // is ASCII and a raw U+FFFD can only be lossy decoding, never a filename.
-    rawDiff = await readGit(['-c', 'core.quotepath=true', '-c', 'diff.algorithm=myers',
+    // Without --binary a binary change is one `Binary files … differ` line,
+    // so binary content neither enters review nor spends the byte bound.
+    // The global attributes file and Git's size threshold would otherwise
+    // reclassify text too; both are pinned to a reader-independent value.
+    rawDiff = await readGit([`--attr-source=${emptyTree}`, '-c', `core.attributesFile=${NULL_DEVICE}`,
+      '-c', 'core.bigFileThreshold=512m', '-c', 'core.quotepath=true', '-c', 'diff.algorithm=myers',
       '-c', 'diff.indentHeuristic=true', '-c', 'diff.relative=false', 'diff', '--ignore-submodules=none', '--no-color', '--no-ext-diff', '--no-textconv',
-      '--find-renames=50%', '--full-index', '--binary', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3',
+      '--find-renames=50%', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3',
       mergeBaseSha, headSha, '--'], maxBytes);
   } catch (error) {
-    if (error instanceof PinnedGitObjectsUnavailableError || error instanceof PinnedPatchEncodingError) throw error;
+    if (error instanceof PinnedGitObjectsUnavailableError || error instanceof PinnedPatchEncodingError ||
+      error instanceof HostedFetchBoundError) throw error;
     throw new Error(`Pinned PR diff could not be read within its ${maxBytes}-byte output bound.`);
   }
-  if (/^GIT binary patch$/m.test(rawDiff) || /^Binary files .+ differ$/m.test(rawDiff)) {
-    throw new Error('A complete PR patch contains binary changes that cannot be represented as textual review input.');
-  }
+  const diff = parsePinnedPatch(rawDiff);
+  await refuseAttributeClassifiedBinaries(readGit, emptyTree!, diff);
+  await refuseTextClassifiedBinaries(isUtf8Blob, diff);
+  return { ...diff, mergeBaseSha };
+}
+
+/**
+ * Parse a pinned `git diff --full-index` patch, proving every block became
+ * exactly one file. A binary block becomes a patchless file bound to its blob id.
+ */
+export function parsePinnedPatch(rawDiff: string): Diff {
   // The parser proves each header against its path metadata (or exact
   // same-path symmetry). Counting blocks alone cannot detect wrong identities.
   const diff = parseDiffFromString(rawDiff);
@@ -256,20 +357,57 @@ async function readPinnedPatch(
     throw new Error('Pinned PR patch parsing was incomplete; unsupported or ambiguous filenames cannot be skipped.');
   }
   for (const [index, file] of diff.files.entries()) {
+    const block = blocks[index]!;
+    const ids = /^index ([a-f0-9]+)\.\.([a-f0-9]+)/m.exec(block);
+    if (ids) file.blobSha = /^0+$/.test(ids[2]!) ? ids[1]! : ids[2]!;
+    if (/^Binary files /m.test(block)) {
+      if (!isExactBinaryBlock(block, file)) throw new Error(`Pinned PR patch has a malformed binary change for ${file.filename}.`);
+      refuseRunnableBinary(block, file);
+      file.binary = true;
+      continue;
+    }
     if (file.patch) {
       if (!parseUnifiedDiff(file.patch).ok) throw new Error(`Pinned PR patch is incomplete for ${file.filename}.`);
       const lines = file.patch.split('\n');
       file.additions = lines.filter(line => line.startsWith('+')).length;
       file.deletions = lines.filter(line => line.startsWith('-')).length;
     }
-    const ids = /^index ([a-f0-9]+)\.\.([a-f0-9]+)/m.exec(blocks[index]!);
-    if (ids) file.blobSha = /^0+$/.test(ids[2]!) ? ids[1]! : ids[2]!;
   }
-  return { ...diff, mergeBaseSha };
+  return diff;
+}
+
+/**
+ * Interpreters accept arbitrary bytes in comments, so content alone cannot
+ * prove a file is not code. A binary that stays in the tree leaves review only
+ * when its name is no known source or text language and it is not executable.
+ * A deletion runs nothing, so it always leaves review.
+ */
+function refuseRunnableBinary(block: string, file: FileChange): void {
+  if (file.status === 'deleted') return;
+  const language = detectLanguage(file.filename);
+  if (language !== 'generic') {
+    throw new Error(`Pinned PR file ${file.filename} is ${language} source that Git prints as binary, so its change cannot be reviewed.`);
+  }
+  const mode = (/^new (?:file )?mode (\d+)$/m.exec(block) ?? /^index [0-9a-f]+\.\.[0-9a-f]+ (\d+)$/m.exec(block))?.[1];
+  if (mode === '100755') {
+    throw new Error(`Pinned PR file ${file.filename} is executable (mode 100755); clear its executable bit (git update-index --chmod=-x -- ${file.filename}) so the binary can be left out of review.`);
+  }
+}
+
+/**
+ * A binary block carries no patch, a full blob id and exactly one closing
+ * `Binary files … differ` line naming this file, so it cannot hide a text hunk.
+ */
+function isExactBinaryBlock(block: string, file: FileChange): boolean {
+  return file.patch === '' && file.blobSha !== undefined && FULL_OBJECT_ID.test(file.blobSha) &&
+    block.match(/^Binary files /gm)?.length === 1 &&
+    binaryChangeLines(file).some(line => block.endsWith(`\n${line}\n`));
 }
 
 const HOSTED_GIT_TIMEOUT_MS = 180_000;
 const HOSTED_GIT_STORAGE_BYTES = 512 * 1024 * 1024;
+const HOSTED_TIME_BOUND = `Hosted PR acquisition exceeded its ${HOSTED_GIT_TIMEOUT_MS / 1000}-second time bound.`;
+const HOSTED_STORAGE_BOUND = `Hosted PR acquisition exceeded its ${HOSTED_GIT_STORAGE_BYTES / 1024 / 1024} MB object storage bound.`;
 
 /**
  * Read GitHub's pinned comparison in a disposable object database. The API
@@ -295,7 +433,7 @@ export async function loadHostedPinnedGitDiff(
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-    GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'https', GIT_CONFIG_COUNT: '0' });
+    GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'https', GIT_CONFIG_COUNT: '0', GIT_ATTR_NOSYSTEM: '1' });
   const token = options.token?.trim();
   if (token) Object.assign(env, { GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: `http.${origin}.extraHeader`,
@@ -320,7 +458,9 @@ export async function loadHostedPinnedGitDiff(
         throw new Error('Hosted PR acquisition did not return the exact comparison commits.');
       }
     }
-    return await readPinnedPatch(readGit, options.expectedMergeBaseSha, options.headSha, maxBytes);
+    const isUtf8Blob = (sha: string) => blobIsUtf8([...argsPrefix, 'cat-file', 'blob', sha], cwd, env, deadline - Date.now(),
+      () => new HostedFetchBoundError(HOSTED_TIME_BOUND));
+    return await readPinnedPatch(readGit, isUtf8Blob, options.expectedMergeBaseSha, options.headSha, maxBytes);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -345,7 +485,7 @@ async function repositoryBytes(directory: string): Promise<number> {
 async function runHostedGit(
   args: string[], cwd: string, env: NodeJS.ProcessEnv, deadline: number, maxBytes: number
 ): Promise<string> {
-  if (Date.now() >= deadline) throw new Error('Hosted PR acquisition exceeded its time bound.');
+  if (Date.now() >= deadline) throw new HostedFetchBoundError(HOSTED_TIME_BOUND);
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, { cwd, env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
@@ -380,11 +520,11 @@ async function runHostedGit(
       }
       diagnosticTail = diagnostic.slice(-128);
     });
-    const timer = setTimeout(() => stop('Hosted PR acquisition exceeded its time bound.'), deadline - Date.now());
+    const timer = setTimeout(() => stop(HOSTED_TIME_BOUND), deadline - Date.now());
     const monitor = setInterval(() => {
       if (storageCheck) return;
       storageCheck = repositoryBytes(cwd).then(bytes => {
-        if (bytes > HOSTED_GIT_STORAGE_BYTES) stop('Hosted PR acquisition exceeded its object storage bound.');
+        if (bytes > HOSTED_GIT_STORAGE_BYTES) stop(HOSTED_STORAGE_BOUND);
       }, () => stop('Hosted PR acquisition could not verify its object storage bound.')).finally(() => { storageCheck = undefined; });
     }, 100);
     child.once('error', () => { failure ??= 'Hosted PR Git process could not start.'; });
@@ -394,8 +534,9 @@ async function runHostedGit(
       void (async () => {
         await storageCheck;
         // Also check quick commands which completed between monitor ticks.
-        if (await repositoryBytes(cwd) > HOSTED_GIT_STORAGE_BYTES) failure ??= 'Hosted PR acquisition exceeded its object storage bound.';
-        if (failure || code !== 0) reject(new Error(failure ?? 'Hosted PR Git acquisition failed.'));
+        if (await repositoryBytes(cwd) > HOSTED_GIT_STORAGE_BYTES) failure ??= HOSTED_STORAGE_BOUND;
+        if (failure === HOSTED_TIME_BOUND || failure === HOSTED_STORAGE_BOUND) reject(new HostedFetchBoundError(failure));
+        else if (failure || code !== 0) reject(new Error(failure ?? 'Hosted PR Git acquisition failed.'));
         else {
           try { resolve(decodeGitText(Buffer.concat(chunks))); } catch (error) { reject(error); }
         }

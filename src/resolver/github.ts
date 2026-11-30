@@ -1,11 +1,12 @@
 import type { Octokit, RestEndpointMethodTypes } from '@octokit/rest';
 import { sourceExceedsReviewCapacity } from '../prepare/chunker.js';
 import { detectLanguage } from '../prepare/language.js';
-import type { Diff, FileChange, PRMetadata } from './types.js';
+import type { BinaryFiles, Diff, FileChange, PRMetadata } from './types.js';
 import { createGitHubClient, getGitHubClientToken, getGitHubPullRequest } from './github-client.js';
-import { loadHostedPinnedGitDiff, loadPinnedGitDiff, PinnedGitObjectsUnavailableError } from './git.js';
+import { HostedFetchBoundError, loadHostedPinnedGitDiff, loadPinnedGitDiff, PinnedGitObjectsUnavailableError } from './git.js';
 import { parseUnifiedDiff } from '../prepare/unified-diff.js';
 import { ancestorDirectories, generatedPathMatcher, leaveOutGenerated } from './generated-paths.js';
+import { gitPathForms } from './git-paths.js';
 
 export interface GitHubTarget {
   owner: string;
@@ -252,9 +253,11 @@ export async function fetchPRDiff(
     // hosted object database; the paginated file list cannot establish it.
     mergeBaseSha = await fetchMergeBaseSha(octokit, target, pr);
   }
-  // Zero counts and a blob digest alone cannot distinguish binary/metadata
-  // changes from omitted text. Certify expected patchless files against the
-  // immutable comparison's raw diff before allowing ordinary remote review.
+  // Zero counts and a blob digest alone cannot distinguish metadata changes
+  // from omitted text. Certify expected patchless files against the immutable
+  // comparison's raw diff before allowing ordinary remote review. A binary is
+  // never certified here: GitHub's binary verdict follows .gitattributes and
+  // any NUL byte, so only the git read decides which binaries leave review.
   // Explicit capacity always requires the complete pinned object path.
   const patchless = options.maxDiffBytes === undefined
     ? await certifiedPatchlessFiles(octokit, target, pr, files)
@@ -277,8 +280,13 @@ export async function fetchPRDiff(
         // ancestry from the same exact comparison if file pagination omitted it.
         mergeBaseSha ??= await fetchMergeBaseSha(octokit, target, pr);
         const hostedToken = token?.trim() || process.env['GITHUB_TOKEN']?.trim() || await getGitHubClientToken(octokit);
-        authoritative = await loadHostedPinnedGitDiff({ ...pinned, expectedMergeBaseSha: mergeBaseSha,
-          ...(hostedToken === undefined ? {} : { token: hostedToken }) });
+        try {
+          authoritative = await loadHostedPinnedGitDiff({ ...pinned, expectedMergeBaseSha: mergeBaseSha,
+            ...(hostedToken === undefined ? {} : { token: hostedToken }) });
+        } catch (hostedError) {
+          if (!(hostedError instanceof HostedFetchBoundError)) throw hostedError;
+          throw new Error(`${hostedError.message} ${await describeBinarySize(octokit, target, files)}`);
+        }
       }
     } catch (error) {
       throw new Error(`Cannot acquire a complete PR patch: ${error instanceof Error ? error.message : String(error)}`);
@@ -345,14 +353,27 @@ export async function fetchPRDiff(
     );
   }
   const { files: fileChanges, leftOut } = leftOutResult;
+  const binaryFiles = listBinaryFiles(fileChanges);
 
   return {
     files: fileChanges,
-    metadata: leftOut ? { ...metadata, leftOut } : metadata,
+    metadata: { ...metadata, ...(leftOut ? { leftOut } : {}), ...(binaryFiles ? { binaryFiles } : {}) },
     source: 'github',
     // The raw diff is the complete patch; it would contradict files with paths left out.
     ...(authoritative?.rawDiff === undefined || leftOut ? {} : { rawDiff: authoritative.rawDiff }),
   };
+}
+
+const MAX_LISTED_BINARY_FILES = 100;
+
+/** The binaries the council reads no patch for, by path and blob id, for the evidence. */
+function listBinaryFiles(files: readonly FileChange[]): BinaryFiles | undefined {
+  const binaries = files
+    .filter((file): file is FileChange & { blobSha: string } => file.binary === true && file.blobSha !== undefined)
+    .map(file => ({ path: file.filename, blobSha: file.blobSha }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  if (binaries.length === 0) return undefined;
+  return { count: binaries.length, files: binaries.slice(0, MAX_LISTED_BINARY_FILES) };
 }
 
 function completeApiPatch(file: ChangedFile): boolean {
@@ -369,6 +390,7 @@ function completeApiPatch(file: ChangedFile): boolean {
 // oversized response can be accumulated or interpreted as a partial diff.
 const MAX_PATCHLESS_COMPARISON_BYTES = 10 * 1024 * 1024;
 
+/** The metadata-only changes (a pure rename or a mode change) the raw comparison proves. */
 async function certifiedPatchlessFiles(
   octokit: Octokit, target: GitHubTarget, pr: PullRequest, files: ChangedFile[]
 ): Promise<Set<ChangedFile>> {
@@ -404,74 +426,61 @@ async function certifiedPatchlessFiles(
     const rawDiff = Buffer.concat(chunks).toString('utf8');
     if (!rawDiff.startsWith('diff --git ') || !rawDiff.endsWith('\n')) return new Set();
     const blocks = rawDiff.split(/^diff --git /m).slice(1);
-    return new Set(candidates.filter(file => {
+    const certified = new Set<ChangedFile>();
+    for (const file of candidates) {
       const oldPath = file.previous_filename ?? file.filename;
       const headers = gitPathForms(`a/${oldPath}`).flatMap(old => gitPathForms(`b/${file.filename}`).map(next => `${old} ${next}\n`));
       const matching = blocks.flatMap(block => {
         const header = headers.find(candidate => block.startsWith(candidate));
         return header ? [block.slice(header.length)] : [];
       });
-      return matching.length === 1 && certifiesNonTextChange(file, matching[0]!);
-    }));
+      if (matching.length === 1 && certifiesMetadataChange(file, matching[0]!)) certified.add(file);
+    }
+    return certified;
   } catch {
     // An unavailable or malformed raw comparison never licenses omission.
     return new Set();
   }
 }
 
-const GIT_PATH_ESCAPES = new Map([[7, '\\a'], [8, '\\b'], [9, '\\t'], [10, '\\n'], [11, '\\v'], [12, '\\f'], [13, '\\r'], [34, '\\"'], [92, '\\\\']]);
-
-/** Git C-quotes a path containing control characters, quotes, backslashes or (core.quotepath) non-ASCII bytes. */
-function quoteGitPath(path: string, quotePath: boolean): string {
-  const bytes = Buffer.from(path, 'utf8');
-  const needsQuote = (byte: number): boolean => byte < 0x20 || byte === 0x22 || byte === 0x5c || byte === 0x7f || (quotePath && byte >= 0x80);
-  if (!bytes.some(needsQuote)) return path;
-  let out = '"';
-  // Bytes Git leaves literal (non-ASCII under core.quotepath=false) are UTF-8
-  // text, so decode each run instead of mapping bytes to characters.
-  let literal: number[] = [];
-  const flush = (): void => { out += Buffer.from(literal).toString('utf8'); literal = []; };
-  for (const byte of bytes) {
-    const escape = GIT_PATH_ESCAPES.get(byte) ?? (needsQuote(byte) ? `\\${byte.toString(8).padStart(3, '0')}` : undefined);
-    if (escape === undefined) { literal.push(byte); continue; }
-    flush();
-    out += escape;
-  }
-  flush();
-  return `${out}"`;
-}
-
-/** Every spelling Git may print a path in, under either core.quotepath setting. */
-function gitPathForms(path: string): string[] {
-  return [...new Set([quoteGitPath(path, true), quoteGitPath(path, false)])];
-}
-
-function certifiesNonTextChange(file: ChangedFile, body: string): boolean {
+function certifiesMetadataChange(file: ChangedFile, body: string): boolean {
   if (!file.sha) return false;
   const lines = body.split('\n');
   if (lines.pop() !== '') return false;
-  // Mode changes can accompany a pure rename or a binary change.
-  let modeChange = false;
-  if (/^old mode [0-7]{6}$/.test(lines[0] ?? '') && /^new mode [0-7]{6}$/.test(lines[1] ?? '')) {
-    modeChange = lines[0]!.slice(9) !== lines[1]!.slice(9);
-    if (!modeChange) return false;
-    lines.splice(0, 2);
+  if (lines.length === 2 && /^old mode [0-7]{6}$/.test(lines[0]!) && /^new mode [0-7]{6}$/.test(lines[1]!)) {
+    return file.status === 'modified' && lines[0]!.slice(9) !== lines[1]!.slice(9);
   }
-  if (lines.length === 0) return modeChange && file.status === 'modified';
-  if (file.status === 'renamed' && file.previous_filename && lines.length === 3 &&
-      lines[0] === 'similarity index 100%' && gitPathForms(file.previous_filename).includes(lines[1]!.slice(12)) &&
-      lines[1]!.startsWith('rename from ') && lines[2]!.startsWith('rename to ') &&
-      gitPathForms(file.filename).includes(lines[2]!.slice(10))) return true;
+  return file.status === 'renamed' && file.previous_filename !== undefined && lines.length === 3 &&
+    lines[0] === 'similarity index 100%' && lines[1]!.startsWith('rename from ') &&
+    gitPathForms(file.previous_filename).includes(lines[1]!.slice(12)) &&
+    lines[2]!.startsWith('rename to ') && gitPathForms(file.filename).includes(lines[2]!.slice(10));
+}
 
-  if (file.status === 'added' && /^new file mode [0-7]{6}$/.test(lines[0] ?? '')) lines.shift();
-  if (file.status === 'removed' && /^deleted file mode [0-7]{6}$/.test(lines[0] ?? '')) lines.shift();
-  if (file.status === 'renamed' && file.previous_filename && /^similarity index (?:[0-9]{1,2}|100)%$/.test(lines[0] ?? '') &&
-      lines[1]?.startsWith('rename from ') && gitPathForms(file.previous_filename).includes(lines[1].slice(12)) &&
-      lines[2]?.startsWith('rename to ') && gitPathForms(file.filename).includes(lines[2].slice(10))) lines.splice(0, 3);
-  if (lines.length !== 2) return false;
-  const index = /^index ([a-f0-9]{7,40})\.\.([a-f0-9]{7,40})(?: [0-7]{6})?$/.exec(lines[0]!);
-  if (!index || !file.sha.startsWith(index[file.status === 'removed' ? 1 : 2]!)) return false;
-  const oldPaths = file.status === 'added' ? ['/dev/null'] : gitPathForms(`a/${file.previous_filename ?? file.filename}`);
-  const newPaths = file.status === 'removed' ? ['/dev/null'] : gitPathForms(`b/${file.filename}`);
-  return oldPaths.some(old => newPaths.some(next => lines[1] === `Binary files ${old} and ${next} differ`));
+const MEBIBYTE = 1024 * 1024;
+
+/**
+ * The size of the PR's binaries, for a refusal that names it. GitHub lists a
+ * binary with no patch and no line counts; GraphQL reports its blob size
+ * without downloading it.
+ */
+async function describeBinarySize(octokit: Octokit, target: GitHubTarget, files: ChangedFile[]): Promise<string> {
+  // A deleted binary's listed blob is its old content, which the fetch reads too.
+  const shas = files.filter(file => !file.patch && file.additions === 0 && file.deletions === 0 &&
+    /^[a-f0-9]{40}$/.test(file.sha ?? '')).map(file => file.sha!);
+  try {
+    let count = 0, bytes = 0;
+    for (let start = 0; start < shas.length; start += 100) {
+      const batch = shas.slice(start, start + 100);
+      const fields = batch.map((sha, index) => `b${index}: object(oid: "${sha}") { ... on Blob { byteSize isBinary } }`).join(' ');
+      const result = await octokit.graphql<{ repository: Record<string, { byteSize: number; isBinary: boolean } | null> }>(
+        `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`,
+        { owner: target.owner, name: target.repo });
+      for (const blob of Object.values(result.repository)) {
+        if (blob?.isBinary) { count++; bytes += blob.byteSize; }
+      }
+    }
+    return `The PR changes ${count} binary file${count === 1 ? '' : 's'} totalling ${(bytes / MEBIBYTE).toFixed(1)} MB.`;
+  } catch {
+    return 'The size of the PR\'s binary files could not be read.';
+  }
 }

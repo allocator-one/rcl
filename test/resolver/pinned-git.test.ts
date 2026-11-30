@@ -195,11 +195,6 @@ describe('pinned PR Git patches', () => {
     expect(diff.files.find(file => file.filename === 'large.ex')?.patch).toContain('x'.repeat(1024));
     expect(Buffer.byteLength(diff.rawDiff!)).toBeGreaterThan(10 * 1024 * 1024);
   });
-
-  it('refuses binary changes instead of counting an empty patch as reviewed', async () => {
-    await expect(loadPinnedGitDiff({ ...input(), baseSha: largeSha, headSha: binarySha }))
-      .rejects.toThrow('binary changes');
-  });
 });
 
 

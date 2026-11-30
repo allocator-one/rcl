@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { access } from 'node:fs/promises';
-import { loadHostedPinnedGitDiff } from '../../src/resolver/git.js';
+import { HostedFetchBoundError, loadHostedPinnedGitDiff } from '../../src/resolver/git.js';
 
 const mocks = vi.hoisted(() => ({ spawn: vi.fn(), oversizedStorage: false }));
 vi.mock('child_process', async importOriginal => ({
@@ -61,7 +61,8 @@ beforeEach(() => {
         return;
       }
       if (args.includes('config')) child.stdout.write(`${origin}\n`);
-      if (args.includes('rev-parse')) child.stdout.write(`${wrongCommit ? baseSha : args.at(-1)!.split('^')[0]}\n`);
+      if (args.includes('--show-object-format')) child.stdout.write('sha1\n');
+      else if (args.includes('rev-parse')) child.stdout.write(`${wrongCommit ? baseSha : args.at(-1)!.split('^')[0]}\n`);
       if (args.includes('diff')) child.stdout.write(invalidUtf8 ? Buffer.concat([Buffer.from(rawDiff), Buffer.from([0xe9, 0x0a])]) : rawDiff);
       child.emit('close', 0);
     });
@@ -119,7 +120,7 @@ describe('hosted pinned PR object acquisition', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     pauseDiff = true;
     const pending = loadHostedPinnedGitDiff(input());
-    const assertion = expect(pending).rejects.toThrow('output bound');
+    const assertion = expect(pending).rejects.toThrow('exceeded its 180-second time bound');
     await vi.waitFor(() => expect(mocks.spawn.mock.calls.some(([, args]) => args.includes('diff'))).toBe(true));
     await vi.advanceTimersByTimeAsync(180_000);
     await assertion;
@@ -183,7 +184,9 @@ describe('hosted pinned PR object acquisition', () => {
 
   it('refuses retained objects above the finite storage bound', async () => {
     mocks.oversizedStorage = true;
-    await expect(loadHostedPinnedGitDiff(input())).rejects.toThrow('object storage bound');
+    const refusal = loadHostedPinnedGitDiff(input());
+    await expect(refusal).rejects.toThrow('exceeded its 512 MB object storage bound');
+    await expect(refusal).rejects.toBeInstanceOf(HostedFetchBoundError);
     await expectRemoved();
   });
 
@@ -191,7 +194,8 @@ describe('hosted pinned PR object acquisition', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     pauseFetch = true;
     const pending = loadHostedPinnedGitDiff(input());
-    const assertion = expect(pending).rejects.toThrow('time bound');
+    const assertion = Promise.all([expect(pending).rejects.toThrow('exceeded its 180-second time bound'),
+      expect(pending).rejects.toBeInstanceOf(HostedFetchBoundError)]);
     await vi.waitFor(() => expect(mocks.spawn.mock.calls.some(([, args]) => args.includes('fetch'))).toBe(true));
     await vi.advanceTimersByTimeAsync(180_000);
     await assertion;

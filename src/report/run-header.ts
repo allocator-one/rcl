@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { Config } from '../config/schema.js';
 import type { ResolvedGatingConfig } from '../consensus/gating.js';
 import type { StrictFallbackMarker } from '../consensus/strict-fallback.js';
-import type { Diff, FileChange, LeftOutPaths } from '../resolver/types.js';
+import type { BinaryFiles, Diff, FileChange, LeftOutPaths } from '../resolver/types.js';
 import type { ReviewAssignment } from '../roles/types.js';
 import { detectProvider } from '../roles/dispatcher.js';
 import type { ReviewerEvidenceDescriptor } from './reviewer-evidence.js';
@@ -48,6 +48,8 @@ export interface RunTarget {
   diff_sha256: string;
   /** Generated files whose patch the council did not read; each is still bound in `diff_sha256`. */
   left_out?: LeftOutPaths;
+  /** Binary files the council read no patch for; each is still bound in `diff_sha256`. */
+  binary_files?: { count: number; files: { path: string; blob_sha: string }[] };
   files: number;
   additions: number;
   deletions: number;
@@ -140,6 +142,7 @@ export interface RunHeaderInput {
     headRef?: string;
     baseRef?: string;
     leftOut?: LeftOutPaths;
+    binaryFiles?: BinaryFiles;
   };
   diff: Diff;
   roster: RosterEntry[];
@@ -524,6 +527,8 @@ export function buildRunHeader(input: RunHeaderInput): RunHeader {
       ...(target.baseRef !== undefined ? { base_ref: target.baseRef } : {}),
       diff_sha256: diffDigest(diff.files),
       ...(target.leftOut !== undefined ? { left_out: target.leftOut } : {}),
+      ...(target.binaryFiles !== undefined ? { binary_files: { count: target.binaryFiles.count,
+        files: target.binaryFiles.files.map(file => ({ path: file.path, blob_sha: file.blobSha })) } } : {}),
       files: diff.files.length,
       additions: diff.files.reduce((sum, f) => sum + f.additions, 0),
       deletions: diff.files.reduce((sum, f) => sum + f.deletions, 0),
