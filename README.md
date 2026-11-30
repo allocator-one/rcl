@@ -40,6 +40,10 @@ and keeps `.review-council.yml` and the skill names `/rcl` and `/rcl-converge`.
 else; nothing on this page changes for you. The fork declares no `rcl`
 executable, so it installs beside this package.
 
+A change to Infra One's review gate lands in the fork first, in harness-cli's
+`src/rcl/`, and comes here only when this package needs it too. harness-cli's
+`src/rcl/FORK.md` describes how the two stay in step.
+
 ### Migrating from `review-council`
 
 Earlier releases were published as `review-council`. Both packages install the
