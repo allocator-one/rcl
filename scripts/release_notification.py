@@ -17,13 +17,32 @@ import os
 import re
 import sys
 import time
+import typing
 import urllib.error
 import urllib.parse
 import urllib.request
 
+class Project(typing.NamedTuple):
+    """One announced project.
+
+    `package` is what npm serves and the announcement links to. `key` is the
+    idempotency prefix and must never change for a project, or its next release
+    posts twice and reconciliation loses the history. `source_package` is the
+    name in the repository's own package.json when that is not the published
+    package (a private root that assembles the published one).
+    """
+    package: str
+    product: str
+    key: str
+    source_package: str | None = None
+
+
 PROJECTS = {
-    'allocator-one/rcl': ('@allocator-one/rcl', 'RCL', 'rcl'),
-    'allocator-one/harness-cli': ('@allocator-one/harness-cli', 'Harness CLI', 'harness-cli'),
+    'allocator-one/rcl': Project('@allocator-one/rcl', 'RCL', 'rcl'),
+    # The repository, its private root package and the key keep the name from when the product was
+    # "Harness CLI"; only @allocator-one/infraone ships. Do not rename the key: see Project.
+    'allocator-one/harness-cli': Project('@allocator-one/infraone', 'Infra One CLI', 'harness-cli',
+                                         source_package='@allocator-one/harness-cli'),
 }
 STABLE = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z')
 MAX_PAYLOAD = 256 * 1024
@@ -236,7 +255,7 @@ def text(value, limit):
 
 
 def build_payload(repository, version, previous, comparison):
-    package, product, _key = PROJECTS[repository]
+    package, product = PROJECTS[repository][:2]
     commits = []
     commits_for_summary = comparison.get('commits', [])
     if not isinstance(commits_for_summary, list):
@@ -321,7 +340,7 @@ def signed_headers(secret, repository, version, body, timestamp):
         'Content-Type': 'application/json',
         'X-Infra-One-Timestamp': str(timestamp),
         'X-Infra-One-Signature': 'sha256=' + digest,
-        'Idempotency-Key': f'{PROJECTS[repository][2]}-npm-v{version}',
+        'Idempotency-Key': f'{PROJECTS[repository].key}-npm-v{version}',
     }
 
 
@@ -345,13 +364,14 @@ def main():
     version, sha, run_attempt = validate_run(github(f'actions/runs/{run_id}'), repository)
     if github(f'commits/v{version}').get('sha') != sha:
         raise NotificationError('Release tag no longer matches the successful workflow')
-    package_name = PROJECTS[repository][0]
+    package_name = PROJECTS[repository].package
+    source_name = PROJECTS[repository].source_package or package_name
     package_file = github(f'contents/package.json?ref={sha}')
     try:
         source_package = json.loads(base64.b64decode(package_file['content'], validate=False))
     except (KeyError, ValueError, UnicodeError):
         raise NotificationError('Could not decode the release package manifest') from None
-    validate_package(source_package, package_name, version, sha)
+    validate_package(source_package, source_name, version, sha)
     metadata, current_attestation = published_release(package_name, version)
     previous = previous_version(metadata, version)
     versions = metadata['versions']
@@ -376,7 +396,7 @@ def main():
         print(f'Validated {repository} v{version}: {len(body)} bytes, {payload["included_commits"]} commits; no webhook sent.')
         return
     request(url, headers=signed_headers(secret, repository, version, body, int(time.time())), body=body)
-    print(f'Accepted {PROJECTS[repository][1]} {version}.')
+    print(f'Accepted {PROJECTS[repository].product} {version}.')
 
 
 if __name__ == '__main__':
