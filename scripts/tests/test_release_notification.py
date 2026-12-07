@@ -166,6 +166,39 @@ class ReleaseNotificationTest(unittest.TestCase):
         self.assertEqual(headers['Idempotency-Key'], 'rcl-npm-v4.1.6')
         self.assertNotEqual(headers['Idempotency-Key'], n.signed_headers('x' * 43, 'allocator-one/harness-cli', '4.1.6', body, 123)['Idempotency-Key'])
 
+    def test_cli_releases_announce_as_infra_one_cli_and_keep_the_reconciliation_key(self):
+        repository = 'allocator-one/harness-cli'
+        payload = n.build_payload(repository, '1.38.0', '1.37.2', {'total_commits': 0, 'commits': [], 'files': []})
+        self.assertEqual(payload['release_header'], '**Infra One CLI 1.38.0**\n\n')
+        self.assertEqual(payload['product'], 'Infra One CLI')
+        self.assertEqual(payload['package'], '@allocator-one/infraone')
+        self.assertEqual(payload['npm_url'], 'https://www.npmjs.com/package/@allocator-one/infraone/v/1.38.0')
+        # The key must stay what it was while the product was called Harness CLI: a new key re-posts
+        # the announcement and orphans the history reconciliation reads.
+        headers = n.signed_headers('x' * 43, repository, '1.38.0', n.encode_payload(payload), 123)
+        self.assertEqual(headers['Idempotency-Key'], 'harness-cli-npm-v1.38.0')
+
+    def test_cli_release_checks_the_published_package_against_the_private_source_manifest(self):
+        repository = 'allocator-one/harness-cli'
+        source = {'name': '@allocator-one/harness-cli', 'version': '1.38.0', 'private': True}
+        published = {'name': '@allocator-one/infraone', 'version': '1.38.0', 'gitHead': 'a' * 40}
+        previous = {'name': '@allocator-one/infraone', 'version': '1.37.2', 'gitHead': 'b' * 40}
+        responses = [self.run_data(head_branch='v1.38.0', head_repository={'full_name': repository},
+                                   path='.github/workflows/release.yml'),
+                     {'sha': 'a' * 40},
+                     {'content': base64.b64encode(json.dumps(source).encode()).decode()},
+                     {'versions': {'1.37.2': previous, '1.38.0': published}},
+                     {'sha': 'b' * 40},
+                     {'status': 'ahead', 'total_commits': 1, 'commits': [], 'files': []}]
+        env = {'GITHUB_REPOSITORY': repository, 'RELEASE_RUN_ID': '42', 'GH_TOKEN': 'private-github-token',
+               'NOTIFICATION_DRY_RUN': '1'}
+        output = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), patch.object(n, 'json_response', side_effect=responses), \
+                patch.object(n, 'request') as post, contextlib.redirect_stdout(output):
+            n.main()
+        post.assert_not_called()
+        self.assertIn('Validated allocator-one/harness-cli v1.38.0', output.getvalue())
+
     def test_rejects_wrong_publication_identity(self):
         n.validate_package({'name': 'review-council', 'version': '4.1.6'}, 'review-council', '4.1.6', 'a' * 40)
         for publication in [{'name': 'other', 'version': '4.1.6'},
